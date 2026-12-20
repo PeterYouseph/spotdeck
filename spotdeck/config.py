@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 
 
@@ -63,6 +62,13 @@ class LibrespotConfig:
 
 
 @dataclass
+class VibeConfig:
+    lastfm_api_key: str = ""
+    ollama_url: str = ""
+    ollama_model: str = "llama3.2"
+
+
+@dataclass
 class AppConfig:
     client_id: str = ""
     redirect_uri: str = DEFAULT_REDIRECT_URI
@@ -73,6 +79,7 @@ class AppConfig:
     flow: FlowConfig = field(default_factory=FlowConfig)
     archiver: ArchiverConfig = field(default_factory=ArchiverConfig)
     librespot: LibrespotConfig = field(default_factory=LibrespotConfig)
+    vibe: VibeConfig = field(default_factory=VibeConfig)
 
     @property
     def config_path(self) -> Path:
@@ -85,6 +92,10 @@ class AppConfig:
     @property
     def db_path(self) -> Path:
         return get_data_dir() / "history.db"
+
+    @property
+    def quotes_path(self) -> Path:
+        return get_data_dir() / "quotes.md"
 
     @property
     def cache_dir(self) -> Path:
@@ -144,6 +155,11 @@ def render_config_toml(cfg: AppConfig) -> str:
             f'backend = {_fmt_value(cfg.librespot.backend)}',
             f"bitrate = {cfg.librespot.bitrate}",
             f'binary = {_fmt_value(cfg.librespot.binary)}',
+            "",
+            "[vibe]",
+            f'lastfm_api_key = {_fmt_value(cfg.vibe.lastfm_api_key)}',
+            f'ollama_url = {_fmt_value(cfg.vibe.ollama_url)}',
+            f'ollama_model = {_fmt_value(cfg.vibe.ollama_model)}',
             "",
         ]
     )
@@ -223,6 +239,16 @@ def load_config(path: Path | None = None) -> AppConfig:
             cfg.librespot.backend = str(ls_raw.get("backend", cfg.librespot.backend))
             cfg.librespot.bitrate = int(ls_raw.get("bitrate", cfg.librespot.bitrate))
             cfg.librespot.binary = str(ls_raw.get("binary", cfg.librespot.binary))
+
+        vibe_raw = raw.get("vibe", {})
+        if isinstance(vibe_raw, dict):
+            cfg.vibe.lastfm_api_key = str(
+                vibe_raw.get("lastfm_api_key", cfg.vibe.lastfm_api_key)
+            )
+            cfg.vibe.ollama_url = str(vibe_raw.get("ollama_url", cfg.vibe.ollama_url))
+            cfg.vibe.ollama_model = str(
+                vibe_raw.get("ollama_model", cfg.vibe.ollama_model)
+            )
 
     # Environment variable override for convenience
     env_client_id = os.environ.get("SPOTDECK_CLIENT_ID") or os.environ.get(
