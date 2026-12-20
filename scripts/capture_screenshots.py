@@ -125,13 +125,15 @@ async def capture_all() -> None:
 
             await pilot.press("n")
             await pilot.pause(0.3)
+            await pilot.press("v")
+            await pilot.pause(0.2)
             client.seek(19_000)
             await app._poll_spotify()
             app._tick_ui_clock()
             await pilot.pause(0.2)
-            f2 = render_app_to_pil(app, "SpotDeck — 1 · Cockpit (Live Synced Karaoke & Visualizer)")
+            f2 = render_app_to_pil(app, "SpotDeck — 1 · Cockpit (Animated Vinyl & Synced Karaoke)")
             frames.append(f2)
-            durations.append(2000)
+            durations.append(2200)
 
             await pilot.press("/")
             await pilot.pause(0.2)

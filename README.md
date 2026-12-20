@@ -31,12 +31,13 @@ SpotDeck is written in pure Python (`>=3.11`) with zero OS-locked dependencies. 
 | ![Own Your Wrapped](docs/screenshots/03-wrapped.png) | ![Flow State and Tools](docs/screenshots/04-flow-and-tools.png) |
 
 ## Features
-- **Terminal Cockpit TUI (`spotdeck`)**: Truecolor Unicode album art, live playback-reactive visualizer strip, seek (`[`/`]`), shuffle (`s`), repeat (`l`), fullscreen karaoke (`k`), lyric quote bookmarks (`b`), synced lyrics via free [LRCLIB](https://lrclib.net), Up Next queue, and Enter-to-play search/playlists.
+- **Terminal Cockpit TUI (`spotdeck`)**: Truecolor album art with **4 animated visual modes (`v`)** (*Album Art*, *Animated Vinyl*, *Full Visualizer*, and *Animated GIF Canvas* from `~/.local/share/spotdeck/canvases/`), playback controls, seek (`[`/`]`), shuffle (`s`), repeat (`l`), fullscreen karaoke (`k`), synced lyrics via free [LRCLIB](https://lrclib.net), and Up Next queue.
+- **Go to Radio & Track Actions**: Start Song/Playlist Radio (`g` / `spotdeck radio`, with automatic DIY Seed Radio fallback), Like/Unlike (`h` / `♥`), browse Liked Songs, Go to Album (`o`), Add to Playlist, Copy Share Link (`c`), and bookmark lyric quotes (`b`).
 - **DIY Mood/Vibe Auto-Queue DJ (`spotdeck vibe`)**: Zero-cost replacement for Spotify's removed `/recommendations` using MusicBrainz tags, optional Last.fm or local Ollama, and built-in mood seeds.
 - **24/7 Local Listening Tracker ("Own Your Wrapped")**: Logs every play & skip into local SQLite (`~/.local/share/spotdeck/history.db`) from the TUI or a `systemd --user` background daemon (`spotdeck daemon --install-service`), with terminal stats and shareable **HTML Wrapped export** (`spotdeck stats --export wrapped.html`).
 - **Toggleable Flow State Auto-DJ**: Optional Pomodoro timer (`f`) that auto-switches your Spotify playlist/volume between Focus and Break phases, plus CLI/Git hooks (`spotdeck hook build-pass`, `spotdeck hook install-git`).
 - **Playlist Archiver & Power-Tools**: Deduplicated weekly snapshots (`spotdeck archive`) plus in-place `dedupe`, `sort`, and `merge` (`spotdeck playlist`).
-- **Dual Audio Modes (UI-selectable)**: Switch between **Remote Control** and the embedded **Official-DRM Web Speaker** (`w` / `spotdeck --web-speaker`) right inside the TUI.
+- **Dual Audio Modes & Themes**: Switch between **Remote Control** and the embedded **Official-DRM Web Speaker** (`w`), and cycle 22+ themes (`t`, persisted in `config.toml`).
 
 ## Installation
 
@@ -88,6 +89,8 @@ spotdeck                                       # Launch Terminal Cockpit TUI
 spotdeck --web-speaker                         # Launch TUI + Official-DRM Web Speaker
 spotdeck webplayer                             # Run standalone Official-DRM Web Speaker
 spotdeck --demo                                # Try full TUI with demo playback & lyrics
+spotdeck radio                                 # Start Radio from the currently playing track
+spotdeck like                                  # Save currently playing track to Liked Songs
 spotdeck vibe "lofi coding" --queue            # Auto-queue tracks matching a mood/vibe
 spotdeck daemon                                # Background SQLite listening tracker
 spotdeck daemon --install-service              # Auto-start tracker via systemd --user
@@ -110,6 +113,10 @@ spotdeck archive --cron                        # Print Monday 9am cron job
 | `s` / `l` | Toggle Shuffle / Cycle Repeat (`off` → `all` → `track`) |
 | `+` / `-` | Volume up / down |
 | `k` | Toggle Fullscreen Synced Karaoke Lyrics |
+| `v` | Cycle Visual Mode (*Album Art* / *Animated Vinyl* / *Full Visualizer* / *GIF Canvas*) |
+| `g` | Go to Radio (Song / Playlist Radio with DIY Seed fallback) |
+| `h` | Like / Unlike (`♥`) track |
+| `o` / `c` | Go to Album / Copy Spotify Share Link |
 | `b` | Bookmark active lyric quote + timestamp to `quotes.md` |
 | `/` | Jump to Search (`Enter` plays row, `a` adds to queue) |
 | `f` | Toggle Flow State Pomodoro |

@@ -9,7 +9,7 @@ import httpx
 
 from spotdeck.spotify import SpotifyClientProtocol, Track
 
-USER_AGENT = "SpotDeck/0.2.0 (https://github.com/PeterYouseph/spotdeck)"
+USER_AGENT = "SpotDeck/0.3.0 (https://github.com/PeterYouseph/spotdeck)"
 
 # Built-in vibe keyword expansions so Vibe DJ always works offline/zero-key
 VIBE_SEEDS: dict[str, list[str]] = {

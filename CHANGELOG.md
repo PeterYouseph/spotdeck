@@ -5,6 +5,18 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- **Go to Radio (`g` / `spotdeck radio` / Tab 2 Playlist & Track Radio)**: Launches Spotify Song/Playlist Radio via `spotify:station:` URIs and automatically falls back to **DIY Seed Radio** (MusicBrainz / Last.fm / Ollama + Spotify Search) when station URIs aren't accepted on an account or device.
+- **Spotify Track & Library Actions**:
+  - **Like / Unlike (`h` / `♥` button / `spotdeck like`)**: Live saved-track indicator with `user-library-modify` scope and a **Liked Songs** button in Tab 2 (`GET /me/tracks`).
+  - **Go to Album (`o` / `Album` button)**: Inspect and play all tracks from the current track's album (`GET /albums/{id}`).
+  - **Add to Playlist (`+ Playlist`)**: Add the active or highlighted track directly into any selected playlist in Tab 2.
+  - **Copy Share Link (`c` / `Copy` button)**: Copies `https://open.spotify.com/track/{id}` across WSL (`clip.exe`), Linux (`wl-copy`/`xclip`/`xsel`), macOS (`pbcopy`), and Windows.
+- **Animated Terminal Visual Modes (`v` / Tab 4 Appearance picker)**:
+  - Cycle between **Album Art**, **Animated Vinyl** (spinning record + rotating specular sheen + album-palette glow), **Full-Panel Truecolor Spectrum Visualizer**, and **Animated Canvas (GIF)** (renders real looping `.gif` canvases from `~/.local/share/spotdeck/canvases/<track_id>.gif` or falls back to a procedural album-palette plasma animation).
+
 ## [0.2.2] - 2026-12-20
 
 ### Fixed
