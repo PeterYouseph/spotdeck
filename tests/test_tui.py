@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import httpx
 import pytest
 from textual.widgets import DataTable, Input, Static, TabbedContent
 
@@ -190,3 +191,80 @@ async def test_tui_all_themes_including_ansi_render_without_crash(
         saved = save_config(cfg)
         reloaded = load_config(saved)
         assert reloaded.theme == "ansi-dark"
+
+
+@pytest.mark.asyncio
+async def test_web_speaker_flag_opens_browser_once_and_syncs_queue(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    opened: list[str] = []
+    monkeypatch.setattr("spotdeck.webplayer.open_url_in_browser", lambda u: opened.append(u) or True)
+
+    cfg = AppConfig(poll_interval_seconds=60.0)
+    db = HistoryDB(cfg.db_path)
+    client = DemoSpotifyClient()
+
+    transfer_calls: list[str] = []
+    orig_transfer = client.transfer_playback
+
+    def spy_transfer(device_id: str, play: bool = True) -> None:
+        transfer_calls.append(device_id)
+        orig_transfer(device_id, play=play)
+
+    monkeypatch.setattr(client, "transfer_playback", spy_transfer)
+
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=True,
+        start_web_speaker=True,
+        open_web_speaker_browser=True,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.2)
+        await app._poll_spotify()
+        await pilot.pause(0.2)
+        await app._poll_spotify()
+        await pilot.pause(0.2)
+
+        # Browser must open EXACTLY ONCE (no tab-opening loop!)
+        assert len(opened) == 1
+        # Repeated device polls must NOT trigger phantom transfer_playback calls!
+        assert len(transfer_calls) == 0
+
+        # Simulate Web Playback SDK reporting live next_tracks via /api/status
+        client._devices[0].id = "web_sdk_dev"
+        client._devices[0].name = "SpotDeck Web Speaker"
+        await app._poll_spotify()
+
+        headers = {"X-SpotDeck-Nonce": app.web_player.session_nonce}
+        resp = httpx.post(
+            f"{app.web_player.url}api/status",
+            headers=headers,
+            json={
+                "ready": True,
+                "device_id": "web_sdk_dev",
+                "message": "Playing",
+                "current_track_id": "demo_1",
+                "next_tracks": [
+                    {
+                        "id": "sdk_next_42",
+                        "uri": "spotify:track:sdk_next_42",
+                        "name": "Fresh SDK Queue Track [Live]",
+                        "artists": ["Web SDK Band"],
+                        "album": "Live Queue",
+                        "duration_ms": 195_000,
+                    }
+                ],
+            },
+            timeout=5.0,
+        )
+        assert resp.status_code == 200
+
+        app._tick_ui_clock()
+        await pilot.pause(0.1)
+        queue_text = str(app.query_one("#queue-content", Static).render())
+        assert "Fresh SDK Queue Track [Live]" in queue_text

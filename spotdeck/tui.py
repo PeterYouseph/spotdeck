@@ -368,8 +368,6 @@ class SpotDeckApp(App[None]):
             demo_mode=demo_mode,
         )
         self._audio_mode: str = "remote"
-        self._updating_audio_mode: bool = False
-        self._updating_theme: bool = False
         self._karaoke_fullscreen: bool = False
         self._web_speaker_was_ready: bool = False
 
@@ -384,9 +382,10 @@ class SpotDeckApp(App[None]):
         self._playlists: list[Playlist] = []
         self._current_lyrics: LyricsResult | None = None
         self._last_track_id: str = ""
+        self._last_device_signature: tuple[tuple[tuple[str, str], ...], str] | None = None
+        self._last_wp_heartbeat: float = 0.0
         self._stats_days: int | None = 30
         self._status_message: str = "DEMO MODE (no credentials needed)" if demo_mode else "LIVE Spotify"
-        self._updating_devices = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -418,7 +417,7 @@ class SpotDeckApp(App[None]):
                                 ("Web Speaker (Official DRM Browser Tab)", "web_speaker"),
                             ],
                             allow_blank=False,
-                            value="remote",
+                            value="web_speaker" if self._start_web_speaker_on_mount else "remote",
                             id="audio-mode-select",
                         )
                         yield Label("Playback Device:")
@@ -617,14 +616,18 @@ class SpotDeckApp(App[None]):
         try:
             state = await asyncio.to_thread(self.client.get_playback)
             devices = await asyncio.to_thread(self.client.get_devices)
-            queue = await asyncio.to_thread(self.client.get_queue)
         except Exception as exc:
             self._set_status(f"API error: {exc}")
             return
 
+        try:
+            api_queue = await asyncio.to_thread(self.client.get_queue)
+        except Exception:
+            api_queue = []
+
         self._playback = state
         self._devices = devices
-        self._queue = queue
+        self._queue = self._resolve_effective_queue(api_queue, state)
 
         committed = self.tracker.process_state(state)
         if committed is not None:
@@ -635,6 +638,7 @@ class SpotDeckApp(App[None]):
         self._render_queue()
         if self.web_player.is_running:
             wp_st = self.web_player.status()
+            self._last_wp_heartbeat = wp_st.last_heartbeat
             self._refresh_speaker_view()
             if wp_st.ready and wp_st.device_id and not self._web_speaker_was_ready:
                 self._web_speaker_was_ready = True
@@ -654,6 +658,47 @@ class SpotDeckApp(App[None]):
 
         dev_name = state.device.name if (state and state.device) else "No active device"
         self._set_status(f"Device: {dev_name}")
+
+    def _resolve_effective_queue(
+        self, api_queue: list[Track], state: PlaybackState | None
+    ) -> list[Track]:
+        """Combine Web Playback SDK live next_tracks with Spotify Web API /me/player/queue."""
+        current_id = state.track.id if (state and state.track) else ""
+        cleaned_api: list[Track] = list(api_queue)
+        if cleaned_api and current_id and cleaned_api[0].id == current_id:
+            cleaned_api = cleaned_api[1:]
+
+        if self.web_player.is_running:
+            wp_st = self.web_player.status()
+            active_is_web = bool(
+                state
+                and state.device
+                and wp_st.device_id
+                and (
+                    state.device.id == wp_st.device_id
+                    or state.device.name == wp_st.device_name
+                )
+            )
+            if wp_st.next_tracks and (active_is_web or not cleaned_api):
+                merged: list[Track] = []
+                seen_ids: set[str] = {current_id} if current_id else set()
+                for track in wp_st.next_tracks:
+                    key = track.id or track.uri or track.name
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        merged.append(track)
+                # Append deeper lookahead from Web API if it agrees / has extra items
+                for track in cleaned_api:
+                    key = track.id or track.uri or track.name
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        merged.append(track)
+                return merged
+
+        return cleaned_api
+
+    def _schedule_delayed_refresh(self, delay_seconds: float = 0.6) -> None:
+        self.set_timer(delay_seconds, self._poll_spotify)
 
     async def _load_track_extras(self, track: Track) -> None:
         art_text = await asyncio.to_thread(
@@ -689,6 +734,16 @@ class SpotDeckApp(App[None]):
             if transitioned:
                 self._refresh_stats_view()
                 self._set_status(flow_st.last_action)
+
+        # React immediately when Web Speaker reports a track/queue change from the browser
+        if self.web_player.is_running:
+            wp_st = self.web_player.status()
+            if wp_st.last_heartbeat > self._last_wp_heartbeat:
+                self._last_wp_heartbeat = wp_st.last_heartbeat
+                self._queue = self._resolve_effective_queue(self._queue, self._playback)
+                self._render_queue()
+                self._refresh_speaker_view()
+                self.set_timer(0.25, self._poll_spotify)
 
     def _render_playback(self) -> None:
         state = self._playback
@@ -733,24 +788,31 @@ class SpotDeckApp(App[None]):
             active = next((d.id for d in self._devices if d.is_active), self._devices[0].id)
             active_val = active
 
-        self._updating_devices = True
-        try:
+        signature = (tuple(options), active_val)
+        if signature == self._last_device_signature:
+            return
+        self._last_device_signature = signature
+
+        with select.prevent(Select.Changed):
             select.set_options(options)
             select.value = active_val
-        finally:
-            self._updating_devices = False
 
     def _render_queue(self) -> None:
         widget = self.query_one("#queue-content", Static)
         if not self._queue:
             widget.update("[dim]Queue is empty. Search tracks in tab 2 to add songs![/]")
             return
-        lines = []
+        text = Text()
         for idx, track in enumerate(self._queue[:8], start=1):
-            lines.append(
-                f"[bold #1DB954]{idx}.[/] {track.name} [dim]— {track.artist_display} ({_fmt_ms(track.duration_ms)})[/]"
+            if idx > 1:
+                text.append("\n")
+            text.append(f"{idx}. ", style="bold #1DB954")
+            text.append(track.name)
+            text.append(
+                f" — {track.artist_display} ({_fmt_ms(track.duration_ms)})",
+                style="dim",
             )
-        widget.update("\n".join(lines))
+        widget.update(text)
 
     def _render_lyrics(self) -> None:
         widget = self.query_one("#lyrics-content", Static)
@@ -859,22 +921,25 @@ class SpotDeckApp(App[None]):
         self.query_one("#flow-action-log", Static).update(f"Status: {st.last_action}")
 
     def _set_audio_mode(self, mode: str) -> None:
+        if mode == self._audio_mode and (
+            mode != "web_speaker" or self.web_player.is_running
+        ):
+            return
+
         if mode == "web_speaker":
             self._audio_mode = "web_speaker"
             _, msg = self.web_player.start(open_browser=self._open_web_speaker_browser)
             self._set_status(f"Web Speaker: {msg}")
         else:
             self._audio_mode = "remote"
+            self._web_speaker_was_ready = False
             if self.web_player.is_running:
                 self.web_player.stop()
             self._set_status("Remote Control mode (pick any open Spotify device)")
 
         select = self.query_one("#audio-mode-select", Select)
-        self._updating_audio_mode = True
-        try:
+        with select.prevent(Select.Changed):
             select.value = self._audio_mode
-        finally:
-            self._updating_audio_mode = False
         self._refresh_speaker_view()
 
     def _refresh_speaker_view(self) -> None:
@@ -925,6 +990,7 @@ class SpotDeckApp(App[None]):
         try:
             await asyncio.to_thread(self.client.next_track)
             await self._poll_spotify()
+            self._schedule_delayed_refresh(0.7)
         except Exception as exc:
             self._set_status(f"Next track failed: {exc}")
 
@@ -934,6 +1000,7 @@ class SpotDeckApp(App[None]):
         try:
             await asyncio.to_thread(self.client.previous_track)
             await self._poll_spotify()
+            self._schedule_delayed_refresh(0.7)
         except Exception as exc:
             self._set_status(f"Previous track failed: {exc}")
 
@@ -985,11 +1052,8 @@ class SpotDeckApp(App[None]):
                 pass
         try:
             select = self.query_one("#theme-select", Select)
-            self._updating_theme = True
-            try:
+            with select.prevent(Select.Changed):
                 select.value = theme_name
-            finally:
-                self._updating_theme = False
         except Exception:
             pass
         self._set_status(f"Theme: {theme_name}")
@@ -1136,22 +1200,19 @@ class SpotDeckApp(App[None]):
 
     async def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "theme-select":
-            if self._updating_theme:
-                return
             self._apply_theme(str(event.value), persist=True)
             return
         if event.select.id == "audio-mode-select":
-            if self._updating_audio_mode:
-                return
             self._set_audio_mode(str(event.value))
             return
-        if event.select.id != "device-select" or self._updating_devices:
+        if event.select.id != "device-select":
             return
         val = str(event.value)
         if val and val != "__none__":
             try:
                 await asyncio.to_thread(self.client.transfer_playback, val, True)
                 await self._poll_spotify()
+                self._schedule_delayed_refresh(0.7)
             except Exception as exc:
                 self._set_status(f"Transfer failed: {exc}")
 
@@ -1259,6 +1320,7 @@ class SpotDeckApp(App[None]):
                     await asyncio.to_thread(self.client.play, None, [track.uri], None)
                     self._set_status(f"Playing '{track.name}'")
                 await self._poll_spotify()
+                self._schedule_delayed_refresh(0.7)
             except Exception as exc:
                 self._set_status(f"Playback action failed: {exc}")
 
@@ -1273,6 +1335,7 @@ class SpotDeckApp(App[None]):
                 await asyncio.to_thread(self.client.play, pl.uri, None, None)
                 self._set_status(f"Playing playlist '{pl.name}'")
                 await self._poll_spotify()
+                self._schedule_delayed_refresh(0.7)
             except Exception as exc:
                 self._set_status(f"Playlist playback failed: {exc}")
 
