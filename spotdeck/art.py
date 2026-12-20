@@ -16,13 +16,15 @@ def render_image_to_text(image: Image.Image, width: int = 24, height_rows: int =
     """Render a PIL image into crisp truecolor Unicode half-block ('▀') Rich Text."""
     pixel_height = height_rows * 2
     img = image.convert("RGB").resize((width, pixel_height), Image.Resampling.LANCZOS)
-    pixels = img.load()
     out = Text()
 
     for y in range(0, pixel_height, 2):
         for x in range(width):
-            r1, g1, b1 = pixels[x, y]
-            r2, g2, b2 = pixels[x, min(y + 1, pixel_height - 1)]
+            top = img.getpixel((x, y))
+            bot = img.getpixel((x, min(y + 1, pixel_height - 1)))
+            assert isinstance(top, tuple) and isinstance(bot, tuple)
+            r1, g1, b1 = top[:3]
+            r2, g2, b2 = bot[:3]
             out.append(
                 "▀",
                 Style(
@@ -44,7 +46,6 @@ def generate_placeholder_art(seed: str, width: int = 24, height_rows: int = 12) 
 
     px_h = height_rows * 2
     img = Image.new("RGB", (width, px_h))
-    px = img.load()
     cx, cy = width / 2.0, px_h / 2.0
     radius = min(width, px_h) * 0.34
 
@@ -59,7 +60,7 @@ def generate_placeholder_art(seed: str, width: int = 24, height_rows: int = 12) 
                 r, g, b = accent
             elif dist < radius * 0.28:
                 r, g, b = (18, 18, 22)
-            px[x, y] = (r, g, b)
+            img.putpixel((x, y), (r, g, b))
     return render_image_to_text(img, width=width, height_rows=height_rows)
 
 

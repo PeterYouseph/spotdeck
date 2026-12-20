@@ -21,7 +21,6 @@ from typing import Any
 
 import httpx
 
-
 AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 

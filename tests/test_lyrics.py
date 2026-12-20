@@ -13,7 +13,7 @@ def test_parse_lrc_handles_timestamps_and_multi_tags() -> None:
     [00:25.10][01:05.25] Chorus line
     """
     lines = parse_lrc(sample)
-    assert [l.time_ms for l in lines] == [5000, 15500, 25100, 65250]
+    assert [line.time_ms for line in lines] == [5000, 15500, 25100, 65250]
     assert lines[0].text == "First line"
     assert lines[2].text == "Chorus line"
     assert lines[3].text == "Chorus line"

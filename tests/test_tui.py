@@ -12,9 +12,12 @@ from spotdeck.tui import SpotDeckApp
 
 
 @pytest.mark.asyncio
-async def test_tui_boots_controls_playback_searches_and_toggles_flow(tmp_path: Path) -> None:
+async def test_tui_boots_controls_playback_searches_and_toggles_flow(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     cfg = AppConfig(poll_interval_seconds=60.0)
-    db = HistoryDB(tmp_path / "tui_history.db")
+    db = HistoryDB(cfg.db_path)
     client = DemoSpotifyClient()
 
     app = SpotDeckApp(
@@ -24,21 +27,51 @@ async def test_tui_boots_controls_playback_searches_and_toggles_flow(tmp_path: P
         demo_mode=True,
         open_web_speaker_browser=False,
     )
-    async with app.run_test(size=(120, 40)) as pilot:
+    async with app.run_test(size=(124, 42)) as pilot:
         await pilot.pause()
 
-        # Cockpit loaded with demo track, lyrics, and seeded stats
+        # Cockpit loaded with demo track, visualizer, lyrics, and seeded stats
         title = str(app.query_one("#track-title", Static).render())
         assert "Midnight Compile" in title
 
         # Toggle play/pause with Space
         await pilot.press("space")
         await pilot.pause()
-        assert client.get_playback().is_playing is False
+        pb = client.get_playback()
+        assert pb is not None and pb.is_playing is False
 
         await pilot.press("space")
         await pilot.pause()
-        assert client.get_playback().is_playing is True
+        pb = client.get_playback()
+        assert pb is not None and pb.is_playing is True
+
+        # Seek forward (']'), shuffle ('s'), repeat ('l'), karaoke ('k'), bookmark ('b')
+        before_pos = pb.progress_ms
+        await pilot.press("]")
+        await pilot.pause()
+        pb = client.get_playback()
+        assert pb is not None and pb.progress_ms >= before_pos + 8_000
+
+        await pilot.press("s")
+        await pilot.pause()
+        pb = client.get_playback()
+        assert pb is not None and pb.shuffle_state is True
+
+        await pilot.press("l")
+        await pilot.pause()
+        pb = client.get_playback()
+        assert pb is not None and pb.repeat_state == "context"
+
+        await pilot.press("k")
+        await pilot.pause()
+        assert app._karaoke_fullscreen is True
+        await pilot.press("k")
+        await pilot.pause()
+        assert app._karaoke_fullscreen is False
+
+        await pilot.press("b")
+        await pilot.pause()
+        assert cfg.quotes_path.exists()
 
         # Next track with 'n'
         await pilot.press("n")
@@ -46,7 +79,7 @@ async def test_tui_boots_controls_playback_searches_and_toggles_flow(tmp_path: P
         title_after = str(app.query_one("#track-title", Static).render())
         assert "Lo-Fi Kernel Panic" in title_after
 
-        # Switch to Search tab ('/') and run a query
+        # Switch to Search tab ('/') and run a query + queue with 'a'
         await pilot.press("/")
         await pilot.pause()
         assert app.query_one("#main-tabs", TabbedContent).active == "tab-search"
@@ -57,7 +90,22 @@ async def test_tui_boots_controls_playback_searches_and_toggles_flow(tmp_path: P
         results_table = app.query_one("#search-results", DataTable)
         assert results_table.row_count >= 1
 
-        # Press Escape to unfocus Input so single-key tab shortcuts work
+        # Press Escape to unfocus Input, press 'a' to queue highlighted track
+        await pilot.press("escape")
+        await pilot.pause()
+        q_before = len(client.get_queue())
+        await pilot.press("a")
+        await pilot.pause()
+        assert len(client.get_queue()) == q_before + 1
+
+        # Test DIY Vibe DJ inside Tab 2
+        vibe_input = app.query_one("#vibe-input", Input)
+        vibe_input.value = "lofi coding"
+        await pilot.click("#btn-vibe-queue")
+        await pilot.pause()
+        assert len(client.get_queue()) > q_before + 1
+
+        # Switch to Stats tab ('3') and export Wrapped HTML
         await pilot.press("escape")
         await pilot.pause()
         await pilot.press("3")
@@ -65,6 +113,9 @@ async def test_tui_boots_controls_playback_searches_and_toggles_flow(tmp_path: P
         assert app.query_one("#main-tabs", TabbedContent).active == "tab-stats"
         stats_summary = str(app.query_one("#stats-summary", Static).render())
         assert "Plays:" in stats_summary
+        await pilot.click("#btn-stats-export")
+        await pilot.pause()
+        assert (cfg.db_path.parent / "wrapped.html").exists()
 
         # Switch to Flow & Tools tab and toggle Flow State ('f')
         await pilot.press("4")
@@ -77,11 +128,16 @@ async def test_tui_boots_controls_playback_searches_and_toggles_flow(tmp_path: P
         assert "ON" in flow_display
         assert "FOCUS" in flow_display
 
-        # Archive Discover Weekly from the UI button
+        # Archive & Sort Discover Weekly from Tab 4 buttons
         await pilot.click("#btn-archive-now")
         await pilot.pause()
         arch_text = str(app.query_one("#archive-status", Static).render())
         assert "Archived!" in arch_text
+
+        await pilot.click("#btn-pl-sort-artist")
+        await pilot.pause()
+        sort_text = str(app.query_one("#archive-status", Static).render())
+        assert "Sorted" in sort_text
 
         # Switch Audio Mode to Official Web Speaker right from the UI ('w')
         await pilot.press("w")

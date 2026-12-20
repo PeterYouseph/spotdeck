@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import datetime
 from typing import Any
 
@@ -28,12 +29,36 @@ from spotdeck.archiver import archive_playlist
 from spotdeck.art import AlbumArtRenderer
 from spotdeck.config import AppConfig, save_config
 from spotdeck.db import HistoryDB
-from spotdeck.flow import FlowPhase, FlowStateEngine
+from spotdeck.flow import FlowStateEngine
 from spotdeck.librespot import LibrespotManager
 from spotdeck.lyrics import LyricsProvider, LyricsResult
+from spotdeck.playlists import bookmark_lyric_quote, deduplicate_playlist, sort_playlist
 from spotdeck.spotify import Device, PlaybackState, Playlist, SpotifyClientProtocol, Track
 from spotdeck.tracker import ListeningTracker
+from spotdeck.vibe import generate_vibe_tracks
 from spotdeck.webplayer import WebPlayerServer
+from spotdeck.wrapped_export import export_wrapped_html
+
+
+def _render_visualizer(track_id: str, position_ms: int, is_playing: bool, bars: int = 28) -> str:
+    """Render a smooth playback-reactive Unicode spectrum strip."""
+    glyphs = "▁▂▃▄▅▆▇█"
+    if not is_playing:
+        return f"[dim]{'▁' * bars}[/]"
+    seed = sum(ord(ch) for ch in (track_id or "spotdeck")) % 37
+    t = position_ms / 240.0
+    out: list[str] = []
+    for i in range(bars):
+        wave = (
+            math.sin(t + i * 0.55 + seed) * 0.45
+            + math.cos(t * 1.4 - i * 0.35) * 0.35
+            + 0.55
+        )
+        # Taper slightly toward edges like a real frequency analyzer
+        edge = 1.0 - abs((i - (bars - 1) / 2.0) / (bars / 1.7)) * 0.35
+        level = max(0.0, min(1.0, wave * edge))
+        out.append(glyphs[min(len(glyphs) - 1, int(level * len(glyphs)))])
+    return f"[bold #1DB954]{''.join(out)}[/]"
 
 
 def _fmt_ms(ms: int) -> str:
@@ -149,6 +174,12 @@ class SpotDeckApp(App[None]):
         color: #8b949e;
     }
 
+    #visualizer-strip {
+        height: 1;
+        margin-bottom: 1;
+        content-align: center middle;
+    }
+
     #controls-row {
         height: auto;
         margin-bottom: 1;
@@ -253,9 +284,18 @@ class SpotDeckApp(App[None]):
         Binding("space", "toggle_play", "Play/Pause"),
         Binding("n", "next_track", "Next"),
         Binding("p", "prev_track", "Prev"),
+        Binding("[", "seek_back", "-10s", show=False),
+        Binding("]", "seek_forward", "+10s", show=False),
+        Binding("left", "seek_back", "-10s", show=False),
+        Binding("right", "seek_forward", "+10s", show=False),
+        Binding("s", "toggle_shuffle", "Shuf"),
+        Binding("l", "cycle_repeat", "Rep"),
         Binding("+", "vol_up", "Vol+"),
         Binding("=", "vol_up", "Vol+", show=False),
         Binding("-", "vol_down", "Vol-"),
+        Binding("k", "toggle_karaoke", "Karaoke"),
+        Binding("b", "bookmark_lyric", "Quote", show=False),
+        Binding("a", "queue_highlighted", "Queue", show=False),
         Binding("f", "toggle_flow", "Flow"),
         Binding("w", "toggle_web_speaker", "WebSpeaker"),
         Binding("/", "focus_search", "Search"),
@@ -306,6 +346,8 @@ class SpotDeckApp(App[None]):
         )
         self._audio_mode: str = "remote"
         self._updating_audio_mode: bool = False
+        self._karaoke_fullscreen: bool = False
+        self._web_speaker_was_ready: bool = False
 
         self._playback: PlaybackState | None = None
         self._devices: list[Device] = []
@@ -334,6 +376,7 @@ class SpotDeckApp(App[None]):
                         with Horizontal(id="progress-row"):
                             yield ProgressBar(total=100, show_eta=False, show_percentage=False, id="progress-bar")
                             yield Static("00:00 / 00:00", id="time-label")
+                        yield Static("", id="visualizer-strip")
                         with Horizontal(id="controls-row"):
                             yield Button("|<", id="btn-prev")
                             yield Button("▶ / ||", id="btn-play", variant="success")
@@ -369,12 +412,18 @@ class SpotDeckApp(App[None]):
 
             with TabPane("2 · Search & Playlists", id="tab-search"):
                 with Vertical(classes="panel"):
-                    yield Static("SEARCH TRACKS (Dev Mode cap: 10)", classes="panel-title")
+                    yield Static("SEARCH TRACKS (Dev Mode cap: 10 · Enter=Play · a=Queue)", classes="panel-title")
                     with Horizontal(id="search-bar"):
                         yield Input(placeholder="Search song, artist, or album...", id="search-input")
                         yield Button("Search", id="btn-search", variant="primary")
                         yield Button("Play Selected", id="btn-play-search", variant="success")
                         yield Button("+ Queue", id="btn-queue-search")
+                    with Horizontal(classes="inline-row"):
+                        yield Input(
+                            placeholder="DIY Vibe DJ (e.g. 'lofi coding', 'midnight synth')...",
+                            id="vibe-input",
+                        )
+                        yield Button("Auto-Queue Vibe", id="btn-vibe-queue", variant="primary")
                     yield DataTable(id="search-results", cursor_type="row")
                     yield Static("YOUR PLAYLISTS", classes="panel-title")
                     with Horizontal(classes="inline-row"):
@@ -389,6 +438,7 @@ class SpotDeckApp(App[None]):
                         yield Button("30 Days", id="btn-stats-30", variant="primary")
                         yield Button("All Time", id="btn-stats-all")
                         yield Button("Refresh Stats", id="btn-stats-refresh")
+                        yield Button("Export HTML", id="btn-stats-export", variant="success")
                     yield Static("Loading local SQLite listening stats...", id="stats-summary")
                     yield Static("", id="stats-heatmap")
                     with Horizontal(id="stats-tables"):
@@ -422,7 +472,7 @@ class SpotDeckApp(App[None]):
                             yield Button("Save Presets", id="btn-save-flow", variant="primary")
 
                     with Vertical(classes="panel"):
-                        yield Static("WEEKLY PLAYLIST ARCHIVER", classes="panel-title")
+                        yield Static("WEEKLY PLAYLIST ARCHIVER & POWER-TOOLS", classes="panel-title")
                         with Horizontal(classes="inline-row"):
                             yield Input(
                                 value=self.config.archiver.source_playlist,
@@ -435,7 +485,11 @@ class SpotDeckApp(App[None]):
                                 id="input-arch-dst",
                             )
                             yield Button("Archive Now", id="btn-archive-now", variant="success")
-                        yield Static("Ready to deduplicate & snapshot playlists.", id="archive-status")
+                        with Horizontal(classes="inline-row"):
+                            yield Button("Deduplicate Source", id="btn-pl-dedupe")
+                            yield Button("Sort Source by Date", id="btn-pl-sort-date")
+                            yield Button("Sort Source by Artist", id="btn-pl-sort-artist")
+                        yield Static("Ready to archive, deduplicate, or sort playlists.", id="archive-status")
 
                     with Vertical(classes="panel"):
                         yield Static("AUDIO OUTPUT MODE (REMOTE vs OFFICIAL WEB SPEAKER)", classes="panel-title")
@@ -538,7 +592,19 @@ class SpotDeckApp(App[None]):
         self._render_devices()
         self._render_queue()
         if self.web_player.is_running:
+            wp_st = self.web_player.status()
             self._refresh_speaker_view()
+            if wp_st.ready and wp_st.device_id and not self._web_speaker_was_ready:
+                self._web_speaker_was_ready = True
+                try:
+                    await asyncio.to_thread(
+                        self.client.transfer_playback, wp_st.device_id, True
+                    )
+                    self._set_status("Auto-connected to SpotDeck Web Speaker!")
+                except Exception:
+                    self._set_status("SpotDeck Web Speaker ready in device list")
+            elif not wp_st.ready:
+                self._web_speaker_was_ready = False
 
         if state and state.track and state.track.id != self._last_track_id:
             self._last_track_id = state.track.id
@@ -567,6 +633,11 @@ class SpotDeckApp(App[None]):
             self.query_one("#time-label", Static).update(
                 f"{_fmt_ms(pos)} / {_fmt_ms(dur)}"
             )
+            self.query_one("#visualizer-strip", Static).update(
+                _render_visualizer(
+                    self._playback.track.id, pos, self._playback.is_playing
+                )
+            )
             if self._current_lyrics and self._current_lyrics.has_synced:
                 self._render_lyrics()
 
@@ -588,14 +659,24 @@ class SpotDeckApp(App[None]):
         t = state.track
         play_icon = "▶" if state.is_playing else "⏸"
         vol = state.device.volume_percent if (state.device and state.device.volume_percent is not None) else "?"
+        badges: list[str] = [f"Vol {vol}%"]
+        if state.shuffle_state:
+            badges.append("SHUF")
+        if state.repeat_state == "context":
+            badges.append("REP:ALL")
+        elif state.repeat_state == "track":
+            badges.append("REP:1")
         self.query_one("#track-title", Static).update(f"{play_icon}  {t.name}")
         self.query_one("#track-artist", Static).update(t.artist_display)
-        self.query_one("#track-album", Static).update(f"{t.album} · Vol {vol}%")
+        self.query_one("#track-album", Static).update(f"{t.album} · {' · '.join(badges)}")
 
         pos = state.estimated_progress_ms
         dur = max(1, t.duration_ms)
         self.query_one("#progress-bar", ProgressBar).update(total=dur, progress=min(pos, dur))
         self.query_one("#time-label", Static).update(f"{_fmt_ms(pos)} / {_fmt_ms(dur)}")
+        self.query_one("#visualizer-strip", Static).update(
+            _render_visualizer(t.id, pos, state.is_playing)
+        )
 
     def _render_devices(self) -> None:
         select = self.query_one("#device-select", Select)
@@ -856,6 +937,84 @@ class SpotDeckApp(App[None]):
         next_mode = "remote" if self._audio_mode == "web_speaker" else "web_speaker"
         self._set_audio_mode(next_mode)
 
+    async def action_seek_back(self) -> None:
+        if self._input_is_focused() or not self._playback or not self._playback.track:
+            return
+        target = max(0, self._playback.estimated_progress_ms - 10_000)
+        try:
+            await asyncio.to_thread(self.client.seek, target)
+            await self._poll_spotify()
+        except Exception as exc:
+            self._set_status(f"Seek failed: {exc}")
+
+    async def action_seek_forward(self) -> None:
+        if self._input_is_focused() or not self._playback or not self._playback.track:
+            return
+        dur = self._playback.track.duration_ms
+        target = min(dur, self._playback.estimated_progress_ms + 10_000)
+        try:
+            await asyncio.to_thread(self.client.seek, target)
+            await self._poll_spotify()
+        except Exception as exc:
+            self._set_status(f"Seek failed: {exc}")
+
+    async def action_toggle_shuffle(self) -> None:
+        if self._input_is_focused():
+            return
+        new_state = not (self._playback.shuffle_state if self._playback else False)
+        try:
+            await asyncio.to_thread(self.client.set_shuffle, new_state)
+            await self._poll_spotify()
+            self._set_status(f"Shuffle {'ON' if new_state else 'OFF'}")
+        except Exception as exc:
+            self._set_status(f"Shuffle failed: {exc}")
+
+    async def action_cycle_repeat(self) -> None:
+        if self._input_is_focused():
+            return
+        order = ["off", "context", "track"]
+        cur = self._playback.repeat_state if self._playback else "off"
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "context"
+        try:
+            await asyncio.to_thread(self.client.set_repeat, nxt)
+            await self._poll_spotify()
+            self._set_status(f"Repeat: {nxt.upper()}")
+        except Exception as exc:
+            self._set_status(f"Repeat failed: {exc}")
+
+    def action_toggle_karaoke(self) -> None:
+        if self._input_is_focused():
+            return
+        self.query_one("#main-tabs", TabbedContent).active = "tab-cockpit"
+        self._karaoke_fullscreen = not self._karaoke_fullscreen
+        self.query_one("#left-col", Vertical).display = not self._karaoke_fullscreen
+        self.query_one("#queue-panel", Vertical).display = not self._karaoke_fullscreen
+        self._set_status(
+            "Karaoke Fullscreen ON (press 'k' to exit)"
+            if self._karaoke_fullscreen
+            else "Karaoke Fullscreen OFF"
+        )
+
+    def action_bookmark_lyric(self) -> None:
+        if self._input_is_focused() or not self._playback or not self._playback.track:
+            return
+        pos = self._playback.estimated_progress_ms
+        line_text = ""
+        if self._current_lyrics and self._current_lyrics.has_synced:
+            idx = self._current_lyrics.active_index(pos)
+            if 0 <= idx < len(self._current_lyrics.synced):
+                line_text = self._current_lyrics.synced[idx].text
+        out_path = bookmark_lyric_quote(
+            self.config.quotes_path, self._playback.track, pos, line_text
+        )
+        self._set_status(f"Saved quote to {out_path.name}")
+
+    async def action_queue_highlighted(self) -> None:
+        if self._input_is_focused():
+            return
+        if self.query_one("#main-tabs", TabbedContent).active == "tab-search":
+            await self._play_selected_search(queue_only=True)
+
     def action_focus_search(self) -> None:
         if self._input_is_focused():
             return
@@ -888,12 +1047,19 @@ class SpotDeckApp(App[None]):
         self._refresh_stats_view()
 
     def action_blur_input(self) -> None:
-        if self._input_is_focused():
-            self.set_focus(None)
+        self.set_focus(None)
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search-input":
             await self._run_search()
+        elif event.input.id == "vibe-input":
+            await self._run_vibe_dj()
+
+    async def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "search-results":
+            await self._play_selected_search(queue_only=False)
+        elif event.data_table.id == "playlists-table":
+            await self._play_selected_playlist()
 
     async def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "audio-mode-select":
@@ -925,6 +1091,8 @@ class SpotDeckApp(App[None]):
             await self.action_vol_down()
         elif bid == "btn-search":
             await self._run_search()
+        elif bid == "btn-vibe-queue":
+            await self._run_vibe_dj()
         elif bid == "btn-play-search":
             await self._play_selected_search(queue_only=False)
         elif bid == "btn-queue-search":
@@ -944,6 +1112,10 @@ class SpotDeckApp(App[None]):
             self._refresh_stats_view()
         elif bid == "btn-stats-refresh":
             self._refresh_stats_view()
+        elif bid == "btn-stats-export":
+            out = self.config.db_path.parent / "wrapped.html"
+            export_wrapped_html(self.db.get_stats(days=self._stats_days), out)
+            self._set_status(f"Exported Wrapped HTML -> {out}")
         elif bid == "btn-flow-toggle":
             st = await asyncio.to_thread(self.flow.toggle)
             self._refresh_flow_view()
@@ -970,6 +1142,12 @@ class SpotDeckApp(App[None]):
             self._set_status(f"Saved Flow presets to {saved}")
         elif bid == "btn-archive-now":
             await self._run_archive_now()
+        elif bid == "btn-pl-dedupe":
+            await self._run_playlist_tool("dedupe")
+        elif bid == "btn-pl-sort-date":
+            await self._run_playlist_tool("sort_date")
+        elif bid == "btn-pl-sort-artist":
+            await self._run_playlist_tool("sort_artist")
         elif bid == "btn-mode-remote":
             self._set_audio_mode("remote")
         elif bid == "btn-web-start":
@@ -984,6 +1162,7 @@ class SpotDeckApp(App[None]):
             msg = self.librespot.stop()
             self._refresh_speaker_view()
             self._set_status(msg)
+        self.set_focus(None)
 
     async def _play_selected_search(self, queue_only: bool) -> None:
         table = self.query_one("#search-results", DataTable)
@@ -1030,3 +1209,58 @@ class SpotDeckApp(App[None]):
             await self._load_playlists()
         except Exception as exc:
             status_widget.update(f"[bold red]Archive failed:[/] {exc}")
+
+    async def _run_vibe_dj(self) -> None:
+        prompt = self.query_one("#vibe-input", Input).value.strip()
+        if not prompt:
+            return
+        self._set_status(f"Vibe DJ building queue for '{prompt}'...")
+        seed = self._playback.track if self._playback else None
+        try:
+            res = await asyncio.to_thread(
+                generate_vibe_tracks,
+                self.client,
+                prompt,
+                count=5,
+                queue_tracks=True,
+                use_external=not self.demo_mode,
+                lastfm_api_key=self.config.vibe.lastfm_api_key,
+                ollama_url=self.config.vibe.ollama_url,
+                ollama_model=self.config.vibe.ollama_model,
+                seed_track=seed,
+            )
+            self._search_tracks = res.tracks
+            table = self.query_one("#search-results", DataTable)
+            table.clear()
+            for t in res.tracks:
+                table.add_row(t.name, t.artist_display, t.album, _fmt_ms(t.duration_ms), key=t.id)
+            self._set_status(
+                f"Vibe DJ ({res.engine}): queued {res.queued_count} tracks for '{prompt}'"
+            )
+            await self._poll_spotify()
+        except Exception as exc:
+            self._set_status(f"Vibe DJ failed: {exc}")
+
+    async def _run_playlist_tool(self, action: str) -> None:
+        src = self.query_one("#input-arch-src", Input).value.strip()
+        status_widget = self.query_one("#archive-status", Static)
+        try:
+            if action == "dedupe":
+                res = await asyncio.to_thread(deduplicate_playlist, self.client, src)
+                status_widget.update(
+                    f"[bold #1DB954]Deduplicated '{res.playlist_name}':[/] "
+                    f"removed {res.removed_count} duplicate(s) ({res.unique_count} unique tracks)."
+                )
+            elif action == "sort_date":
+                sres = await asyncio.to_thread(sort_playlist, self.client, src, by="release_date")
+                status_widget.update(
+                    f"[bold #1DB954]Sorted '{sres.playlist_name}'[/] by release date ({sres.track_count} tracks)."
+                )
+            elif action == "sort_artist":
+                sres = await asyncio.to_thread(sort_playlist, self.client, src, by="artist")
+                status_widget.update(
+                    f"[bold #1DB954]Sorted '{sres.playlist_name}'[/] by artist ({sres.track_count} tracks)."
+                )
+            await self._load_playlists()
+        except Exception as exc:
+            status_widget.update(f"[bold red]Playlist tool failed:[/] {exc}")
