@@ -5,6 +5,15 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-20
+
+### Improved
+- **Responsive TUI Across Terminal Sizes (`60×20` → `180×50+`)**:
+  - Added live `on_resize` breakpoints (`-narrow` `< 102` cols, `-ultra-narrow` `< 76` cols, `-short` `< 34` rows) so SpotDeck adapts cleanly from compact split panes (`60×30`, `80×24`) to laptops (`100×30`) and wide desktops (`124×42+`).
+  - Added dynamic album-art / visual-mode scaling (`26×10` desktop → `20×8` medium → `14×5` compact → auto-hidden below 21 rows), 1-row borderless buttons on short terminals, fluid `1fr` playback/action controls, and vertically stacked Cockpit & Wrapped tables on narrow terminals.
+  - Wrapped the Cockpit left column, Library tab, and Wrapped tab in `VerticalScroll` containers and tightened `TabbedContent` / `TabPane` sizing to eliminate outer screen scrollbars and keep every control reachable on small windows.
+  - Added multi-size + `ansi-dark` / `ansi-light` responsive regression tests (`test_tui_responsive_breakpoints_resize_and_ansi_small_terminals`).
+
 ## [0.3.3] - 2026-12-20
 
 ### Fixed
