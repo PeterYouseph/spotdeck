@@ -1,0 +1,667 @@
+"""Spotify Web API client (2026-compliant endpoints) + offline DemoSpotifyClient."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import httpx
+
+from spotdeck.auth import SpotifyAuthManager
+
+
+API_BASE = "https://api.spotify.com/v1"
+
+
+class SpotifyAPIError(RuntimeError):
+    """Raised on Spotify Web API HTTP errors."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(f"Spotify API {status_code}: {message}")
+        self.status_code = status_code
+        self.message = message
+
+
+@dataclass
+class Track:
+    id: str
+    uri: str
+    name: str
+    artists: list[str]
+    album: str
+    duration_ms: int
+    image_url: str = ""
+    release_date: str = ""
+    explicit: bool = False
+
+    @property
+    def artist_display(self) -> str:
+        return ", ".join(self.artists) if self.artists else "Unknown Artist"
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> "Track":
+        album_obj = data.get("album") or {}
+        images = album_obj.get("images") or []
+        image_url = images[0].get("url", "") if images else ""
+        artists = [
+            str(a.get("name", ""))
+            for a in (data.get("artists") or [])
+            if isinstance(a, dict) and a.get("name")
+        ]
+        return cls(
+            id=str(data.get("id") or ""),
+            uri=str(data.get("uri") or ""),
+            name=str(data.get("name") or "Unknown Track"),
+            artists=artists,
+            album=str(album_obj.get("name") or ""),
+            duration_ms=int(data.get("duration_ms") or 0),
+            image_url=str(image_url),
+            release_date=str(album_obj.get("release_date") or ""),
+            explicit=bool(data.get("explicit", False)),
+        )
+
+
+@dataclass
+class Device:
+    id: str
+    name: str
+    type: str
+    is_active: bool
+    volume_percent: int | None = None
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> "Device":
+        vol = data.get("volume_percent")
+        return cls(
+            id=str(data.get("id") or ""),
+            name=str(data.get("name") or "Unknown Device"),
+            type=str(data.get("type") or "Computer"),
+            is_active=bool(data.get("is_active", False)),
+            volume_percent=int(vol) if vol is not None else None,
+        )
+
+
+@dataclass
+class Playlist:
+    id: str
+    uri: str
+    name: str
+    owner: str
+    total_tracks: int
+    public: bool = False
+    description: str = ""
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> "Playlist":
+        owner_obj = data.get("owner") or {}
+        items_meta = data.get("items") or data.get("tracks") or {}
+        total = items_meta.get("total", 0) if isinstance(items_meta, dict) else 0
+        return cls(
+            id=str(data.get("id") or ""),
+            uri=str(data.get("uri") or ""),
+            name=str(data.get("name") or "Untitled"),
+            owner=str(owner_obj.get("display_name") or owner_obj.get("id") or ""),
+            total_tracks=int(total),
+            public=bool(data.get("public", False)),
+            description=str(data.get("description") or ""),
+        )
+
+
+@dataclass
+class PlaybackState:
+    is_playing: bool = False
+    progress_ms: int = 0
+    track: Track | None = None
+    device: Device | None = None
+    shuffle_state: bool = False
+    repeat_state: str = "off"
+    context_uri: str = ""
+    fetched_at: float = field(default_factory=time.time)
+
+    @property
+    def estimated_progress_ms(self) -> int:
+        if not self.track:
+            return 0
+        if not self.is_playing:
+            return min(self.progress_ms, self.track.duration_ms)
+        elapsed_ms = int((time.time() - self.fetched_at) * 1000)
+        return min(self.progress_ms + max(0, elapsed_ms), self.track.duration_ms)
+
+
+class SpotifyClientProtocol(Protocol):
+    def get_playback(self) -> PlaybackState | None: ...
+    def get_devices(self) -> list[Device]: ...
+    def transfer_playback(self, device_id: str, play: bool = True) -> None: ...
+    def play(
+        self,
+        context_uri: str | None = None,
+        uris: list[str] | None = None,
+        device_id: str | None = None,
+    ) -> None: ...
+    def pause(self, device_id: str | None = None) -> None: ...
+    def next_track(self) -> None: ...
+    def previous_track(self) -> None: ...
+    def seek(self, position_ms: int) -> None: ...
+    def set_volume(self, volume_percent: int) -> None: ...
+    def set_shuffle(self, state: bool) -> None: ...
+    def set_repeat(self, state: str) -> None: ...
+    def get_queue(self) -> list[Track]: ...
+    def add_to_queue(self, uri: str) -> None: ...
+    def search_tracks(self, query: str, limit: int = 10) -> list[Track]: ...
+    def get_user_playlists(self, limit: int = 50) -> list[Playlist]: ...
+    def get_playlist_tracks(self, playlist_id: str) -> list[Track]: ...
+    def create_playlist(
+        self, name: str, description: str = "", public: bool = False
+    ) -> Playlist: ...
+    def add_items_to_playlist(self, playlist_id: str, uris: list[str]) -> None: ...
+
+
+class SpotifyClient:
+    """Synchronous HTTP client for the 2026 Spotify Web API."""
+
+    def __init__(self, auth: SpotifyAuthManager, timeout: float = 12.0) -> None:
+        self.auth = auth
+        self._http = httpx.Client(base_url=API_BASE, timeout=timeout)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        token = self.auth.get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        resp = self._http.request(
+            method, path, params=params, json=json_body, headers=headers
+        )
+        if resp.status_code == 204 or not resp.content:
+            return None
+        if resp.status_code >= 400:
+            msg = resp.text
+            try:
+                err = resp.json().get("error", {})
+                if isinstance(err, dict) and err.get("message"):
+                    msg = str(err["message"])
+            except ValueError:
+                pass
+            raise SpotifyAPIError(resp.status_code, msg)
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+
+    def get_playback(self) -> PlaybackState | None:
+        data = self._request("GET", "/me/player")
+        if not data:
+            return None
+        item = data.get("item")
+        track = Track.from_api(item) if isinstance(item, dict) and item.get("id") else None
+        device_raw = data.get("device")
+        device = Device.from_api(device_raw) if isinstance(device_raw, dict) else None
+        context = data.get("context") or {}
+        return PlaybackState(
+            is_playing=bool(data.get("is_playing", False)),
+            progress_ms=int(data.get("progress_ms") or 0),
+            track=track,
+            device=device,
+            shuffle_state=bool(data.get("shuffle_state", False)),
+            repeat_state=str(data.get("repeat_state") or "off"),
+            context_uri=str(context.get("uri") or "") if isinstance(context, dict) else "",
+            fetched_at=time.time(),
+        )
+
+    def get_devices(self) -> list[Device]:
+        data = self._request("GET", "/me/player/devices") or {}
+        return [Device.from_api(d) for d in data.get("devices", []) if isinstance(d, dict)]
+
+    def transfer_playback(self, device_id: str, play: bool = True) -> None:
+        self._request(
+            "PUT",
+            "/me/player",
+            json_body={"device_ids": [device_id], "play": play},
+        )
+
+    def play(
+        self,
+        context_uri: str | None = None,
+        uris: list[str] | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        params = {"device_id": device_id} if device_id else None
+        body: dict[str, Any] | None = None
+        if context_uri:
+            body = {"context_uri": context_uri}
+        elif uris:
+            body = {"uris": uris}
+        self._request("PUT", "/me/player/play", params=params, json_body=body)
+
+    def pause(self, device_id: str | None = None) -> None:
+        params = {"device_id": device_id} if device_id else None
+        self._request("PUT", "/me/player/pause", params=params)
+
+    def next_track(self) -> None:
+        self._request("POST", "/me/player/next")
+
+    def previous_track(self) -> None:
+        self._request("POST", "/me/player/previous")
+
+    def seek(self, position_ms: int) -> None:
+        self._request("PUT", "/me/player/seek", params={"position_ms": max(0, position_ms)})
+
+    def set_volume(self, volume_percent: int) -> None:
+        clamped = max(0, min(100, int(volume_percent)))
+        self._request("PUT", "/me/player/volume", params={"volume_percent": clamped})
+
+    def set_shuffle(self, state: bool) -> None:
+        self._request(
+            "PUT", "/me/player/shuffle", params={"state": "true" if state else "false"}
+        )
+
+    def set_repeat(self, state: str) -> None:
+        if state not in ("off", "context", "track"):
+            state = "off"
+        self._request("PUT", "/me/player/repeat", params={"state": state})
+
+    def get_queue(self) -> list[Track]:
+        data = self._request("GET", "/me/player/queue") or {}
+        tracks: list[Track] = []
+        for item in data.get("queue", []) or []:
+            if isinstance(item, dict) and item.get("id"):
+                tracks.append(Track.from_api(item))
+        return tracks
+
+    def add_to_queue(self, uri: str) -> None:
+        self._request("POST", "/me/player/queue", params={"uri": uri})
+
+    def search_tracks(self, query: str, limit: int = 10) -> list[Track]:
+        # 2026 Dev Mode strictly caps search limit at 10
+        safe_limit = max(1, min(10, int(limit)))
+        data = (
+            self._request(
+                "GET",
+                "/search",
+                params={"q": query, "type": "track", "limit": safe_limit},
+            )
+            or {}
+        )
+        items = (data.get("tracks") or {}).get("items") or []
+        return [Track.from_api(t) for t in items if isinstance(t, dict) and t.get("id")]
+
+    def get_user_playlists(self, limit: int = 50) -> list[Playlist]:
+        playlists: list[Playlist] = []
+        offset = 0
+        page_size = min(50, max(1, limit))
+        while len(playlists) < limit:
+            data = (
+                self._request(
+                    "GET",
+                    "/me/playlists",
+                    params={"limit": page_size, "offset": offset},
+                )
+                or {}
+            )
+            items = data.get("items") or []
+            for p in items:
+                if isinstance(p, dict) and p.get("id"):
+                    playlists.append(Playlist.from_api(p))
+            if not data.get("next") or not items:
+                break
+            offset += len(items)
+        return playlists[:limit]
+
+    def get_playlist_tracks(self, playlist_id: str) -> list[Track]:
+        """Fetch playlist tracks using 2026 `/playlists/{id}/items` endpoint."""
+        tracks: list[Track] = []
+        offset = 0
+        while True:
+            try:
+                data = (
+                    self._request(
+                        "GET",
+                        f"/playlists/{playlist_id}/items",
+                        params={"limit": 100, "offset": offset},
+                    )
+                    or {}
+                )
+            except SpotifyAPIError as exc:
+                # Defensive fallback if an environment still serves legacy `/tracks`
+                if exc.status_code == 404:
+                    data = (
+                        self._request(
+                            "GET",
+                            f"/playlists/{playlist_id}/tracks",
+                            params={"limit": 100, "offset": offset},
+                        )
+                        or {}
+                    )
+                else:
+                    raise
+
+            items = data.get("items") or []
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                inner = entry.get("item") or entry.get("track")
+                if isinstance(inner, dict) and inner.get("id") and inner.get("uri", "").startswith("spotify:track:"):
+                    tracks.append(Track.from_api(inner))
+            if not data.get("next") or not items:
+                break
+            offset += len(items)
+        return tracks
+
+    def create_playlist(
+        self, name: str, description: str = "", public: bool = False
+    ) -> Playlist:
+        """Create playlist via 2026 `POST /me/playlists` endpoint."""
+        data = self._request(
+            "POST",
+            "/me/playlists",
+            json_body={
+                "name": name,
+                "description": description,
+                "public": public,
+            },
+        )
+        return Playlist.from_api(data or {})
+
+    def add_items_to_playlist(self, playlist_id: str, uris: list[str]) -> None:
+        """Add URIs in batches of 100 using 2026 `POST /playlists/{id}/items`."""
+        for idx in range(0, len(uris), 100):
+            batch = uris[idx : idx + 100]
+            try:
+                self._request(
+                    "POST",
+                    f"/playlists/{playlist_id}/items",
+                    json_body={"uris": batch},
+                )
+            except SpotifyAPIError as exc:
+                if exc.status_code == 404:
+                    self._request(
+                        "POST",
+                        f"/playlists/{playlist_id}/tracks",
+                        json_body={"uris": batch},
+                    )
+                else:
+                    raise
+
+
+class DemoSpotifyClient:
+    """Offline interactive simulator so SpotDeck can be explored without API credentials."""
+
+    def __init__(self) -> None:
+        self._catalog: list[Track] = [
+            Track(
+                id="demo_1",
+                uri="spotify:track:demo_1",
+                name="Midnight Compile",
+                artists=["Neon Synthwave"],
+                album="WSL Nights",
+                duration_ms=214_000,
+                release_date="2025-11-04",
+            ),
+            Track(
+                id="demo_2",
+                uri="spotify:track:demo_2",
+                name="Lo-Fi Kernel Panic",
+                artists=["Chill Daemon", "Bitcrusher"],
+                album="Deep Work Vol. 2",
+                duration_ms=192_000,
+                release_date="2026-01-19",
+            ),
+            Track(
+                id="demo_3",
+                uri="spotify:track:demo_3",
+                name="Green Build Anthem",
+                artists=["CI/CD Collective"],
+                album="Ship It",
+                duration_ms=185_000,
+                release_date="2025-07-12",
+            ),
+            Track(
+                id="demo_4",
+                uri="spotify:track:demo_4",
+                name="Coffee Break Bossa",
+                artists=["Espresso Trio"],
+                album="Pomodoro Sessions",
+                duration_ms=168_000,
+                release_date="2024-09-02",
+            ),
+            Track(
+                id="demo_5",
+                uri="spotify:track:demo_5",
+                name="Async Await Dreams",
+                artists=["Event Loop"],
+                album="Concurrency",
+                duration_ms=230_000,
+                release_date="2026-03-08",
+            ),
+        ]
+        self._devices: list[Device] = [
+            Device(
+                id="win_desktop",
+                name="Windows Desktop Spotify",
+                type="Computer",
+                is_active=True,
+                volume_percent=68,
+            ),
+            Device(
+                id="wsl_librespot",
+                name="WSL-SpotDeck (librespot)",
+                type="Speaker",
+                is_active=False,
+                volume_percent=80,
+            ),
+            Device(
+                id="phone_device",
+                name="Pixel Phone",
+                type="Smartphone",
+                is_active=False,
+                volume_percent=55,
+            ),
+        ]
+        self._playlists: dict[str, tuple[Playlist, list[Track]]] = {
+            "pl_focus": (
+                Playlist(
+                    id="pl_focus",
+                    uri="spotify:playlist:pl_focus",
+                    name="Deep Focus Coding",
+                    owner="you",
+                    total_tracks=3,
+                    description="Zero-distraction beats for flow state.",
+                ),
+                [self._catalog[0], self._catalog[1], self._catalog[4]],
+            ),
+            "pl_break": (
+                Playlist(
+                    id="pl_break",
+                    uri="spotify:playlist:pl_break",
+                    name="Pomodoro Break Vibes",
+                    owner="you",
+                    total_tracks=2,
+                    description="Step away from the keyboard.",
+                ),
+                [self._catalog[3], self._catalog[2]],
+            ),
+            "pl_discover": (
+                Playlist(
+                    id="pl_discover",
+                    uri="spotify:playlist:pl_discover",
+                    name="Discover Weekly",
+                    owner="Spotify",
+                    total_tracks=3,
+                    description="Your weekly mixtape of fresh music.",
+                ),
+                [self._catalog[0], self._catalog[2], self._catalog[4]],
+            ),
+        }
+        self._idx = 0
+        self._is_playing = True
+        self._progress_ms = 24_000
+        self._last_tick = time.time()
+        self._shuffle = False
+        self._repeat = "off"
+        self._context_uri = "spotify:playlist:pl_focus"
+        self._queue: list[Track] = [self._catalog[1], self._catalog[2], self._catalog[3]]
+
+    def _advance_clock(self) -> None:
+        now = time.time()
+        if self._is_playing:
+            delta_ms = int((now - self._last_tick) * 1000)
+            self._progress_ms += max(0, delta_ms)
+            current = self._catalog[self._idx]
+            if self._progress_ms >= current.duration_ms:
+                self._progress_ms = 0
+                if self._repeat != "track":
+                    self.next_track()
+        self._last_tick = now
+
+    def _active_device(self) -> Device:
+        for d in self._devices:
+            if d.is_active:
+                return d
+        return self._devices[0]
+
+    def get_playback(self) -> PlaybackState | None:
+        self._advance_clock()
+        return PlaybackState(
+            is_playing=self._is_playing,
+            progress_ms=self._progress_ms,
+            track=self._catalog[self._idx],
+            device=self._active_device(),
+            shuffle_state=self._shuffle,
+            repeat_state=self._repeat,
+            context_uri=self._context_uri,
+            fetched_at=time.time(),
+        )
+
+    def get_devices(self) -> list[Device]:
+        return list(self._devices)
+
+    def transfer_playback(self, device_id: str, play: bool = True) -> None:
+        for d in self._devices:
+            d.is_active = d.id == device_id
+        if play:
+            self._is_playing = True
+            self._last_tick = time.time()
+
+    def play(
+        self,
+        context_uri: str | None = None,
+        uris: list[str] | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        if device_id:
+            self.transfer_playback(device_id, play=True)
+        if context_uri:
+            self._context_uri = context_uri
+            for pl, tracks in self._playlists.values():
+                if pl.uri == context_uri and tracks:
+                    for i, c in enumerate(self._catalog):
+                        if c.uri == tracks[0].uri:
+                            self._idx = i
+                            self._progress_ms = 0
+                            break
+        elif uris:
+            target_uri = uris[0]
+            for i, c in enumerate(self._catalog):
+                if c.uri == target_uri:
+                    self._idx = i
+                    self._progress_ms = 0
+                    break
+        self._is_playing = True
+        self._last_tick = time.time()
+
+    def pause(self, device_id: str | None = None) -> None:
+        self._advance_clock()
+        self._is_playing = False
+
+    def next_track(self) -> None:
+        if self._queue:
+            nxt = self._queue.pop(0)
+            for i, c in enumerate(self._catalog):
+                if c.id == nxt.id:
+                    self._idx = i
+                    break
+        else:
+            self._idx = (self._idx + 1) % len(self._catalog)
+        self._progress_ms = 0
+        self._last_tick = time.time()
+
+    def previous_track(self) -> None:
+        self._idx = (self._idx - 1) % len(self._catalog)
+        self._progress_ms = 0
+        self._last_tick = time.time()
+
+    def seek(self, position_ms: int) -> None:
+        dur = self._catalog[self._idx].duration_ms
+        self._progress_ms = max(0, min(dur, position_ms))
+        self._last_tick = time.time()
+
+    def set_volume(self, volume_percent: int) -> None:
+        self._active_device().volume_percent = max(0, min(100, int(volume_percent)))
+
+    def set_shuffle(self, state: bool) -> None:
+        self._shuffle = bool(state)
+
+    def set_repeat(self, state: str) -> None:
+        self._repeat = state if state in ("off", "context", "track") else "off"
+
+    def get_queue(self) -> list[Track]:
+        return list(self._queue)
+
+    def add_to_queue(self, uri: str) -> None:
+        for c in self._catalog:
+            if c.uri == uri:
+                self._queue.append(c)
+                return
+
+    def search_tracks(self, query: str, limit: int = 10) -> list[Track]:
+        q = query.lower().strip()
+        if not q:
+            return list(self._catalog[:limit])
+        matches = [
+            t
+            for t in self._catalog
+            if q in t.name.lower() or q in t.artist_display.lower() or q in t.album.lower()
+        ]
+        return matches[:limit] if matches else list(self._catalog[: min(3, limit)])
+
+    def get_user_playlists(self, limit: int = 50) -> list[Playlist]:
+        return [pl for pl, _ in self._playlists.values()][:limit]
+
+    def get_playlist_tracks(self, playlist_id: str) -> list[Track]:
+        if playlist_id in self._playlists:
+            return list(self._playlists[playlist_id][1])
+        return []
+
+    def create_playlist(
+        self, name: str, description: str = "", public: bool = False
+    ) -> Playlist:
+        pid = f"pl_custom_{len(self._playlists) + 1}"
+        pl = Playlist(
+            id=pid,
+            uri=f"spotify:playlist:{pid}",
+            name=name,
+            owner="you",
+            total_tracks=0,
+            public=public,
+            description=description,
+        )
+        self._playlists[pid] = (pl, [])
+        return pl
+
+    def add_items_to_playlist(self, playlist_id: str, uris: list[str]) -> None:
+        if playlist_id not in self._playlists:
+            return
+        pl, tracks = self._playlists[playlist_id]
+        by_uri = {t.uri: t for t in self._catalog}
+        for uri in uris:
+            if uri in by_uri:
+                tracks.append(by_uri[uri])
+        pl.total_tracks = len(tracks)
