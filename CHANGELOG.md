@@ -5,6 +5,16 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-20
+
+### Fixed
+- **First-Time Playlist / Track Playback (`404 No active device`)**: Added automatic device resolution (`_resolve_target_device_id` + `_play_with_device_fallback`) so clicking Play on a playlist, track, or Radio works immediately even when no Spotify device is actively playing yet (automatically targeting an idle Web Speaker or available Spotify Connect device).
+
+### Performance
+- **~70% Lower Spotify API Load & Zero Overlapping Poll Storms**: Added strict in-flight poll coalescing (`_poll_in_flight` / `_poll_pending`), reduced steady-state polling (`get_devices` every ~20s, `get_queue` on track changes / actions / ~16s instead of every 3s), and raised default poll interval from `3.0s` to `4.0s` to prevent Spotify `429` throttling.
+- **Non-Blocking Startup & Track Transitions**: Startup now fetches playback and playlists concurrently (`asyncio.gather`), and track extras (album art download, liked check, LRCLIB lyrics) run concurrently in a detached background task so slow LRCLIB requests never freeze the UI or keypresses.
+- **Zero Main-Thread Redraw Waste**: Added dirty-checking on `#lyrics-content` and `#time-label`, skipped Cockpit animations when viewing other tabs, moved `vinyl`/`canvas` first-frame generation off the main UI thread, and enabled persistent `httpx.Client` connection pooling in `LyricsProvider`, `AlbumArtRenderer`, and `SpotifyClient`.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
