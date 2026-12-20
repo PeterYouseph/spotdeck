@@ -11,6 +11,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.theme import Theme
 from textual.widgets import (
     Button,
     DataTable,
@@ -85,6 +86,22 @@ def _render_hourly_heatmap(counts: list[int]) -> str:
     )
 
 
+SPOTDECK_THEME = Theme(
+    name="spotdeck",
+    primary="#1DB954",
+    secondary="#1ed760",
+    accent="#1DB954",
+    foreground="#e6edf3",
+    background="#0e1116",
+    surface="#13171e",
+    panel="#161b22",
+    success="#1DB954",
+    warning="#d29922",
+    error="#f85149",
+    dark=True,
+)
+
+
 class SpotDeckApp(App[None]):
     """Cross-platform Terminal Spotify Cockpit built with Textual."""
 
@@ -93,35 +110,35 @@ class SpotDeckApp(App[None]):
 
     CSS = """
     Screen {
-        background: #0e1116;
-        color: #e6edf3;
+        background: $background;
+        color: $text;
     }
 
     Header {
-        background: #161b22;
-        color: #1DB954;
+        background: $panel;
+        color: $primary;
     }
 
     Footer {
-        background: #161b22;
+        background: $panel;
     }
 
     #status-strip {
         height: 1;
-        background: #161b22;
-        color: #8b949e;
+        background: $panel;
+        color: $text-muted;
         padding: 0 2;
     }
 
     .panel {
-        border: round #2b323b;
-        background: #13171e;
+        border: round $panel-lighten-1;
+        background: $surface;
         padding: 1 2;
         margin: 0 1 1 0;
     }
 
     .panel-title {
-        color: #1DB954;
+        color: $primary;
         text-style: bold;
         margin-bottom: 1;
     }
@@ -131,8 +148,8 @@ class SpotDeckApp(App[None]):
     }
 
     #left-col {
-        width: 46;
-        min-width: 38;
+        width: 48;
+        min-width: 40;
     }
 
     #right-col {
@@ -147,15 +164,15 @@ class SpotDeckApp(App[None]):
 
     #track-title {
         text-style: bold;
-        color: #ffffff;
+        color: $text;
     }
 
     #track-artist {
-        color: #1DB954;
+        color: $primary;
     }
 
     #track-album {
-        color: #8b949e;
+        color: $text-muted;
         margin-bottom: 1;
     }
 
@@ -171,7 +188,7 @@ class SpotDeckApp(App[None]):
     #time-label {
         width: 15;
         text-align: right;
-        color: #8b949e;
+        color: $text-muted;
     }
 
     #visualizer-strip {
@@ -186,9 +203,14 @@ class SpotDeckApp(App[None]):
     }
 
     #controls-row Button {
-        min-width: 5;
+        min-width: 7;
         padding: 0 1;
         margin-right: 1;
+    }
+
+    .-ansi #controls-row Button {
+        min-width: 7;
+        padding: 0;
     }
 
     #device-select {
@@ -261,7 +283,7 @@ class SpotDeckApp(App[None]):
 
     #flow-timer-display {
         text-style: bold;
-        color: #1DB954;
+        color: $primary;
         margin: 1 0;
     }
 
@@ -298,6 +320,7 @@ class SpotDeckApp(App[None]):
         Binding("a", "queue_highlighted", "Queue", show=False),
         Binding("f", "toggle_flow", "Flow"),
         Binding("w", "toggle_web_speaker", "WebSpeaker"),
+        Binding("t", "cycle_theme", "Theme"),
         Binding("/", "focus_search", "Search"),
         Binding("1", "tab_cockpit", "1:Cockpit", show=False),
         Binding("2", "tab_search", "2:Search", show=False),
@@ -346,8 +369,13 @@ class SpotDeckApp(App[None]):
         )
         self._audio_mode: str = "remote"
         self._updating_audio_mode: bool = False
+        self._updating_theme: bool = False
         self._karaoke_fullscreen: bool = False
         self._web_speaker_was_ready: bool = False
+
+        self.register_theme(SPOTDECK_THEME)
+        initial_theme = config.theme if config.theme in self.available_themes else "spotdeck"
+        self.theme = initial_theme
 
         self._playback: PlaybackState | None = None
         self._devices: list[Device] = []
@@ -490,6 +518,20 @@ class SpotDeckApp(App[None]):
                             yield Button("Sort Source by Date", id="btn-pl-sort-date")
                             yield Button("Sort Source by Artist", id="btn-pl-sort-artist")
                         yield Static("Ready to archive, deduplicate, or sort playlists.", id="archive-status")
+
+                    with Vertical(classes="panel"):
+                        yield Static("APPEARANCE & COLOR THEME (PRESS 't' ANYWHERE)", classes="panel-title")
+                        theme_names = ["spotdeck"] + sorted(
+                            k for k in self.available_themes if k != "spotdeck"
+                        )
+                        with Horizontal(classes="inline-row"):
+                            yield Select[str](
+                                options=[(name, name) for name in theme_names],
+                                allow_blank=False,
+                                value=self.theme,
+                                id="theme-select",
+                            )
+                            yield Button("Next Theme (t)", id="btn-next-theme", variant="primary")
 
                     with Vertical(classes="panel"):
                         yield Static("AUDIO OUTPUT MODE (REMOTE vs OFFICIAL WEB SPEAKER)", classes="panel-title")
@@ -931,6 +973,37 @@ class SpotDeckApp(App[None]):
         self._set_status(st.last_action)
         await self._poll_spotify()
 
+    def _apply_theme(self, theme_name: str, persist: bool = True) -> None:
+        if theme_name not in self.available_themes:
+            return
+        self.theme = theme_name
+        self.config.theme = theme_name
+        if persist and not self.demo_mode:
+            try:
+                save_config(self.config)
+            except OSError:
+                pass
+        try:
+            select = self.query_one("#theme-select", Select)
+            self._updating_theme = True
+            try:
+                select.value = theme_name
+            finally:
+                self._updating_theme = False
+        except Exception:
+            pass
+        self._set_status(f"Theme: {theme_name}")
+
+    def action_cycle_theme(self) -> None:
+        if self._input_is_focused():
+            return
+        ordered = ["spotdeck"] + sorted(
+            k for k in self.available_themes if k != "spotdeck"
+        )
+        cur = self.theme if self.theme in ordered else "spotdeck"
+        nxt = ordered[(ordered.index(cur) + 1) % len(ordered)]
+        self._apply_theme(nxt, persist=True)
+
     def action_toggle_web_speaker(self) -> None:
         if self._input_is_focused():
             return
@@ -1062,6 +1135,11 @@ class SpotDeckApp(App[None]):
             await self._play_selected_playlist()
 
     async def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "theme-select":
+            if self._updating_theme:
+                return
+            self._apply_theme(str(event.value), persist=True)
+            return
         if event.select.id == "audio-mode-select":
             if self._updating_audio_mode:
                 return
@@ -1148,6 +1226,8 @@ class SpotDeckApp(App[None]):
             await self._run_playlist_tool("sort_date")
         elif bid == "btn-pl-sort-artist":
             await self._run_playlist_tool("sort_artist")
+        elif bid == "btn-next-theme":
+            self.action_cycle_theme()
         elif bid == "btn-mode-remote":
             self._set_audio_mode("remote")
         elif bid == "btn-web-start":

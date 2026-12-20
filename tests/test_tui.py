@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from textual.widgets import DataTable, Input, Static, TabbedContent
 
-from spotdeck.config import AppConfig
+from spotdeck.config import AppConfig, load_config, save_config
 from spotdeck.db import HistoryDB
 from spotdeck.spotify import DemoSpotifyClient
 from spotdeck.tui import SpotDeckApp
@@ -150,3 +150,43 @@ async def test_tui_boots_controls_playback_searches_and_toggles_flow(
         await pilot.press("w")
         await pilot.pause()
         assert app.web_player.is_running is False
+
+
+@pytest.mark.asyncio
+async def test_tui_all_themes_including_ansi_render_without_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    cfg = AppConfig(poll_interval_seconds=60.0)
+    db = HistoryDB(cfg.db_path)
+    client = DemoSpotifyClient()
+
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=True,
+        open_web_speaker_browser=False,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        assert app.theme == "spotdeck"
+
+        # Cycle through every available theme (including ansi-dark and ansi-light!)
+        for theme_name in list(app.available_themes):
+            app._apply_theme(theme_name, persist=False)
+            await pilot.pause()
+            assert app.theme == theme_name
+
+        # Press 't' shortcut to cycle themes interactively
+        before = app.theme
+        await pilot.press("t")
+        await pilot.pause()
+        assert app.theme != before
+
+        # Verify theme persistence in config.toml
+        cfg.theme = "ansi-dark"
+        saved = save_config(cfg)
+        reloaded = load_config(saved)
+        assert reloaded.theme == "ansi-dark"

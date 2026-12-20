@@ -114,6 +114,7 @@ spotdeck archive --cron                        # Print Monday 9am cron job
 | `/` | Jump to Search (`Enter` plays row, `a` adds to queue) |
 | `f` | Toggle Flow State Pomodoro |
 | `w` | Toggle Official-DRM Web Speaker |
+| `t` | Cycle Color Theme (auto-saved; full picker in Tab 4 or `--theme`) |
 | `1` `2` `3` `4` | Switch tabs (Cockpit / Search / Stats / Flow & Tools) |
 | `r` / `Esc` | Refresh / Unfocus input |
 | `q` | Quit |

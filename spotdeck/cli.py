@@ -102,6 +102,9 @@ def cmd_ui(args: argparse.Namespace, cfg: AppConfig) -> int:
         console.print(Panel(str(exc), title="SpotDeck Setup Required", border_style="yellow"))
         return 1
 
+    if getattr(args, "theme", ""):
+        cfg.theme = str(args.theme).strip()
+
     token_getter = client.auth.get_access_token if isinstance(client, SpotifyClient) else None
     app = SpotDeckApp(
         client=client,
@@ -476,6 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"spotdeck {__version__}")
     parser.add_argument("--demo", action="store_true", help="Run with offline interactive demo data")
     parser.add_argument("--flow", action="store_true", help="Start Flow State Pomodoro immediately")
+    parser.add_argument("--theme", default="", help="Color theme (e.g. spotdeck, dracula, nord, ansi-dark)")
     parser.add_argument("--web-speaker", action="store_true", help="Start Official-DRM Web Speaker automatically")
     parser.add_argument("--speaker", action="store_true", help="Auto-start legacy WSL go-librespot speaker")
 
@@ -484,6 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui = sub.add_parser("ui", help="Launch the Textual Terminal Cockpit (default)")
     p_ui.add_argument("--demo", action="store_true", help="Run in offline demo mode")
     p_ui.add_argument("--flow", action="store_true", help="Start Flow State Pomodoro immediately")
+    p_ui.add_argument("--theme", default="", help="Color theme (e.g. spotdeck, dracula, nord, ansi-dark)")
     p_ui.add_argument("--web-speaker", action="store_true", help="Start Official-DRM Web Speaker automatically")
     p_ui.add_argument("--speaker", action="store_true", help="Auto-start legacy WSL go-librespot speaker")
 

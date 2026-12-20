@@ -72,6 +72,7 @@ class VibeConfig:
 class AppConfig:
     client_id: str = ""
     redirect_uri: str = DEFAULT_REDIRECT_URI
+    theme: str = "spotdeck"
     poll_interval_seconds: float = 3.0
     daemon_poll_seconds: float = 10.0
     skip_threshold_seconds: float = 30.0
@@ -116,9 +117,10 @@ def _fmt_value(value: Any) -> str:
 
 def render_config_toml(cfg: AppConfig) -> str:
     lines: list[str] = [
-        "# SpotDeck configuration (zero-infra local WSL setup)",
+        "# SpotDeck configuration (zero-infra local setup)",
         f'client_id = {_fmt_value(cfg.client_id)}',
         f'redirect_uri = {_fmt_value(cfg.redirect_uri)}',
+        f'theme = {_fmt_value(cfg.theme)}',
         f"poll_interval_seconds = {cfg.poll_interval_seconds}",
         f"daemon_poll_seconds = {cfg.daemon_poll_seconds}",
         f"skip_threshold_seconds = {cfg.skip_threshold_seconds}",
@@ -173,6 +175,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
         cfg.client_id = str(raw.get("client_id", cfg.client_id))
         cfg.redirect_uri = str(raw.get("redirect_uri", cfg.redirect_uri))
+        cfg.theme = str(raw.get("theme", cfg.theme))
         cfg.poll_interval_seconds = float(
             raw.get("poll_interval_seconds", cfg.poll_interval_seconds)
         )
