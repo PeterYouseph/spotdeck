@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "spotdeck"
-version = "0.3.1"
+version = "0.3.2"
 description = "Zero-infra Terminal Spotify Cockpit (Linux, WSL2, macOS, Windows) with synced lyrics, SQLite listening tracker, Flow State Auto-DJ, and Official-DRM Web Speaker."
 readme = "README.md"
 license = { text = "MIT" }

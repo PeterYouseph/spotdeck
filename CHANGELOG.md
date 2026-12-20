@@ -5,6 +5,14 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-20
+
+### Fixed
+- **Spotify HTTP `429 Too Many Requests` Prevention & Cooldown Circuit Breaker**:
+  - `SpotifyClient` now honors the full `Retry-After` duration via a global cooldown timer (`_rate_limited_until`) instead of retrying short-sleeps that re-armed Spotify's 429 penalty window. All requests during cooldown are blocked locally with a live status countdown.
+  - Streamed full live playback state (`current_track`, play/pause, progress, shuffle, repeat, and `next_tracks`, debounced 200ms) locally from the **Official-DRM Web Speaker** SDK — cutting Web Speaker Spotify Web API traffic by >90% and stopping `player_state_changed` heartbeat bursts from triggering polls.
+  - Raised default poll interval to `8.0s`, added adaptive idle slowdown (`16s` when paused/idle), staggered startup playlist loading, and eliminated double-polling after playback actions.
+
 ## [0.3.1] - 2026-12-20
 
 ### Fixed
