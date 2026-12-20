@@ -107,6 +107,10 @@ class LyricsProvider:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.demo_mode = demo_mode
         self._mem: dict[str, LyricsResult] = {}
+        self._http = httpx.Client(timeout=4.0, headers={"User-Agent": USER_AGENT})
+
+    def close(self) -> None:
+        self._http.close()
 
     def _cache_file(self, track: Track) -> Path:
         key = hashlib.sha256(
@@ -170,7 +174,6 @@ class LyricsProvider:
         )
 
     def _fetch_from_lrclib(self, track: Track) -> dict | None:
-        headers = {"User-Agent": USER_AGENT}
         primary_artist = track.artists[0] if track.artists else ""
         params = {
             "track_name": track.name,
@@ -182,24 +185,22 @@ class LyricsProvider:
             params["duration"] = str(max(1, round(track.duration_ms / 1000)))
 
         try:
-            with httpx.Client(timeout=6.0, headers=headers) as client:
-                resp = client.get(f"{LRCLIB_BASE}/get", params=params)
-                if resp.status_code == 200:
-                    return resp.json()
-                # Fallback to fuzzy search if exact match returns 404
-                search_resp = client.get(
-                    f"{LRCLIB_BASE}/search",
-                    params={"q": f"{track.name} {primary_artist}".strip()},
-                )
-                if search_resp.status_code == 200:
-                    results = search_resp.json()
-                    if isinstance(results, list) and results:
-                        # Prefer first entry that has syncedLyrics
-                        for item in results:
-                            if isinstance(item, dict) and item.get("syncedLyrics"):
-                                return item
-                        if isinstance(results[0], dict):
-                            return results[0]
+            resp = self._http.get(f"{LRCLIB_BASE}/get", params=params)
+            if resp.status_code == 200:
+                return resp.json()
+            # Fallback to fuzzy search if exact match returns 404
+            search_resp = self._http.get(
+                f"{LRCLIB_BASE}/search",
+                params={"q": f"{track.name} {primary_artist}".strip()},
+            )
+            if search_resp.status_code == 200:
+                results = search_resp.json()
+                if isinstance(results, list) and results:
+                    for item in results:
+                        if isinstance(item, dict) and item.get("syncedLyrics"):
+                            return item
+                    if isinstance(results[0], dict):
+                        return results[0]
         except httpx.HTTPError:
             return None
         return None

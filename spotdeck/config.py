@@ -74,7 +74,7 @@ class AppConfig:
     redirect_uri: str = DEFAULT_REDIRECT_URI
     theme: str = "spotdeck"
     visual_mode: str = "art"
-    poll_interval_seconds: float = 3.0
+    poll_interval_seconds: float = 4.0
     daemon_poll_seconds: float = 10.0
     skip_threshold_seconds: float = 30.0
     skip_threshold_ratio: float = 0.4

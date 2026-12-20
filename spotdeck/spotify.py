@@ -176,14 +176,18 @@ class SpotifyClient:
     def __init__(
         self,
         auth: SpotifyAuthManager,
-        timeout: float = 12.0,
-        max_retries: int = 3,
-        max_retry_wait: float = 10.0,
+        timeout: float = 8.0,
+        max_retries: int = 2,
+        max_retry_wait: float = 3.0,
     ) -> None:
         self.auth = auth
         self.max_retries = max_retries
         self.max_retry_wait = max_retry_wait
-        self._http = httpx.Client(base_url=API_BASE, timeout=timeout)
+        self._http = httpx.Client(
+            base_url=API_BASE,
+            timeout=timeout,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=6),
+        )
 
     def __enter__(self) -> "SpotifyClient":
         return self

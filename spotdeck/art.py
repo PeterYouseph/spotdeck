@@ -236,6 +236,32 @@ class AlbumArtRenderer:
         self._palette_mem: dict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] = {}
         self._vinyl_frames: dict[tuple[str, int, int], list[Text]] = {}
         self._canvas_frames: dict[tuple[str, int, int], list[Text]] = {}
+        self._http = httpx.Client(timeout=4.0)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def has_cached_mode(
+        self,
+        *,
+        mode: str,
+        track_id: str,
+        image_url: str,
+        fallback_seed: str,
+        width: int = 26,
+        height_rows: int = 11,
+    ) -> bool:
+        """Return True if rendering this mode will be an instant O(1) memory hit."""
+        key = (image_url or fallback_seed, width, height_rows)
+        if mode == "art":
+            return key in self._mem
+        if mode == "visualizer":
+            return key in self._img_mem
+        if mode == "vinyl":
+            return key in self._vinyl_frames
+        gif_path = self._find_gif_canvas(track_id)
+        ckey = (str(gif_path) if gif_path else f"plasma:{fallback_seed}", width, height_rows)
+        return ckey in self._canvas_frames
 
     def _load_base_image(
         self, image_url: str, fallback_seed: str, width: int, height_rows: int
@@ -256,7 +282,7 @@ class AlbumArtRenderer:
             if file_path.exists():
                 raw_bytes = file_path.read_bytes()
             else:
-                resp = httpx.get(image_url, timeout=5.0)
+                resp = self._http.get(image_url)
                 resp.raise_for_status()
                 raw_bytes = resp.content
                 file_path.write_bytes(raw_bytes)
