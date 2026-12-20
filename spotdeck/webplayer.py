@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
 from spotdeck.auth import open_url_in_browser
-from spotdeck.spotify import Track
+from spotdeck.spotify import Device, PlaybackState, Track
 
 
 def _is_local_client(ip_str: str) -> bool:
@@ -171,6 +171,9 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
         reportStatus(false, "Offline");
       });
 
+      let stateTimer = null;
+      const repeatMap = ["off", "context", "track"];
+
       player.addListener("player_state_changed", (state) => {
         if (!state || !state.track_window || !state.track_window.current_track) {
           nowEl.textContent = "";
@@ -181,6 +184,17 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
         const icon = state.paused ? "⏸" : "▶";
         nowEl.textContent = `${icon} ${t.name} — ${artists}`;
 
+        const images = (t.album && t.album.images) || [];
+        const currentTrack = {
+          id: t.id || "",
+          uri: t.uri || "",
+          name: t.name || "Unknown Track",
+          artists: (t.artists || []).map((a) => a.name).filter(Boolean),
+          album: (t.album && t.album.name) || "",
+          album_uri: (t.album && t.album.uri) || "",
+          image_url: images.length ? (images[0].url || "") : "",
+          duration_ms: t.duration_ms || state.duration || 0,
+        };
         const nextTracks = (state.track_window.next_tracks || []).map((nt) => ({
           id: nt.id || "",
           uri: nt.uri || "",
@@ -189,10 +203,19 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
           album: (nt.album && nt.album.name) || "",
           duration_ms: nt.duration_ms || 0,
         }));
-        reportStatus(true, state.paused ? "Paused" : "Playing", {
+        const payload = {
           current_track_id: t.id || "",
+          current_track: currentTrack,
+          is_playing: !state.paused,
+          position_ms: state.position || 0,
+          shuffle_state: Boolean(state.shuffle),
+          repeat_state: repeatMap[state.repeat_mode || 0] || "off",
           next_tracks: nextTracks,
-        });
+        };
+        if (stateTimer) clearTimeout(stateTimer);
+        stateTimer = setTimeout(() => {
+          reportStatus(true, state.paused ? "Paused" : "Playing", payload);
+        }, 200);
       });
 
       player.addListener("authentication_error", ({ message }) => {
@@ -245,6 +268,7 @@ class WebPlayerStatus:
     message: str = "Stopped"
     last_heartbeat: float = 0.0
     current_track_id: str = ""
+    playback: PlaybackState | None = None
     next_tracks: list[Track] = field(default_factory=list)
 
 
@@ -293,6 +317,7 @@ class WebPlayerServer:
                 message=self._status.message,
                 last_heartbeat=self._status.last_heartbeat,
                 current_track_id=self._status.current_track_id,
+                playback=self._status.playback,
                 next_tracks=list(self._status.next_tracks),
             )
 
@@ -397,6 +422,40 @@ class WebPlayerServer:
                                     duration_ms=int(item.get("duration_ms") or 0),
                                 )
                             )
+                raw_cur: Any = data.get("current_track")
+                parsed_playback: PlaybackState | None = None
+                if isinstance(raw_cur, dict) and raw_cur.get("name"):
+                    cur_artists = [str(a) for a in (raw_cur.get("artists") or []) if a]
+                    album_uri = str(raw_cur.get("album_uri") or "")
+                    album_id = album_uri.split(":")[-1] if album_uri.startswith("spotify:album:") else ""
+                    cur_track = Track(
+                        id=str(raw_cur.get("id") or ""),
+                        uri=str(raw_cur.get("uri") or ""),
+                        name=str(raw_cur.get("name") or "Unknown Track"),
+                        artists=cur_artists,
+                        album=str(raw_cur.get("album") or ""),
+                        duration_ms=int(raw_cur.get("duration_ms") or 0),
+                        image_url=str(raw_cur.get("image_url") or ""),
+                        album_id=album_id,
+                        album_uri=album_uri,
+                    )
+                    dev_id = str(data.get("device_id") or "")
+                    parsed_playback = PlaybackState(
+                        is_playing=bool(data.get("is_playing", False)),
+                        progress_ms=int(data.get("position_ms") or 0),
+                        track=cur_track,
+                        device=Device(
+                            id=dev_id,
+                            name=parent.device_name,
+                            type="Computer",
+                            is_active=True,
+                            volume_percent=80,
+                        ),
+                        shuffle_state=bool(data.get("shuffle_state", False)),
+                        repeat_state=str(data.get("repeat_state") or "off"),
+                        fetched_at=time.time(),
+                    )
+
                 with parent._lock:
                     parent._status.ready = bool(data.get("ready", False))
                     parent._status.device_id = str(data.get("device_id") or "")
@@ -404,6 +463,8 @@ class WebPlayerServer:
                     parent._status.last_heartbeat = time.time()
                     if "current_track_id" in data:
                         parent._status.current_track_id = str(data.get("current_track_id") or "")
+                    if parsed_playback is not None:
+                        parent._status.playback = parsed_playback
                     if parsed_next is not None:
                         parent._status.next_tracks = parsed_next
                 body = b'{"ok":true}'
@@ -448,5 +509,6 @@ class WebPlayerServer:
             self._status.device_id = ""
             self._status.message = "Stopped"
             self._status.current_track_id = ""
+            self._status.playback = None
             self._status.next_tracks = []
         return "Stopped SpotDeck Web Speaker."
