@@ -268,3 +268,73 @@ async def test_web_speaker_flag_opens_browser_once_and_syncs_queue(
         await pilot.pause(0.1)
         queue_text = str(app.query_one("#queue-content", Static).render())
         assert "Fresh SDK Queue Track [Live]" in queue_text
+
+
+@pytest.mark.asyncio
+async def test_tui_radio_like_album_playlist_copy_and_visual_modes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr("spotdeck.tui.copy_to_clipboard", lambda _txt: True)
+
+    cfg = AppConfig(poll_interval_seconds=60.0)
+    db = HistoryDB(cfg.db_path)
+    client = DemoSpotifyClient()
+
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=True,
+        open_web_speaker_browser=False,
+    )
+    async with app.run_test(size=(124, 42)) as pilot:
+        await pilot.pause()
+
+        # Cycle through all 4 visual modes ('v') and animate a tick on each
+        seen_modes = [app._visual_mode]
+        for _ in range(4):
+            await pilot.press("v")
+            await pilot.pause()
+            app._tick_ui_clock()
+            seen_modes.append(app._visual_mode)
+        assert {"art", "vinyl", "visualizer", "canvas"}.issubset(set(seen_modes))
+
+        # Toggle Like ('h'): demo_1 starts liked -> unlikes -> likes again
+        assert client.check_saved_tracks(["demo_1"]) == [True]
+        await pilot.press("h")
+        await pilot.pause()
+        assert client.check_saved_tracks(["demo_1"]) == [False]
+        await pilot.press("h")
+        await pilot.pause()
+        assert client.check_saved_tracks(["demo_1"]) == [True]
+
+        # Copy Spotify share link ('c')
+        await pilot.press("c")
+        await pilot.pause()
+        status = str(app.query_one("#status-strip", Static).render())
+        assert "open.spotify.com/track/demo_1" in status
+
+        # Go to Radio ('g') -> triggers DIY Seed Radio fallback & queues tracks
+        q_before = len(client.get_queue())
+        await pilot.press("g")
+        await pilot.pause()
+        assert len(client.get_queue()) > q_before
+
+        # Go to Album ('o') -> switches to Tab 2 and loads album tracks
+        await pilot.press("o")
+        await pilot.pause()
+        assert app.query_one("#main-tabs", TabbedContent).active == "tab-search"
+        assert app.query_one("#search-results", DataTable).row_count >= 1
+
+        # Load Liked Songs button
+        await pilot.click("#btn-load-liked")
+        await pilot.pause()
+        assert app.query_one("#search-results", DataTable).row_count == 2
+
+        # Add selected track to selected playlist
+        before_pl_count = len(client.get_playlist_tracks("pl_focus"))
+        await pilot.click("#btn-add-to-playlist")
+        await pilot.pause()
+        assert len(client.get_playlist_tracks("pl_focus")) == before_pl_count + 1

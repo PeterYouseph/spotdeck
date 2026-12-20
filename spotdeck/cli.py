@@ -25,6 +25,7 @@ from spotdeck.flow import (
 )
 from spotdeck.librespot import LibrespotManager
 from spotdeck.playlists import deduplicate_playlist, merge_playlists, sort_playlist
+from spotdeck.radio import start_radio
 from spotdeck.spotify import DemoSpotifyClient, SpotifyClient, SpotifyClientProtocol
 from spotdeck.tracker import ListeningTracker
 from spotdeck.vibe import generate_vibe_tracks
@@ -240,6 +241,69 @@ def cmd_stats(args: argparse.Namespace, cfg: AppConfig) -> int:
         out_path = export_wrapped_html(stats, Path(args.export).expanduser().resolve())
         console.print(f"[bold #1DB954]Exported shareable Wrapped HTML:[/] {out_path}")
 
+    return 0
+
+
+def cmd_radio(args: argparse.Namespace, cfg: AppConfig) -> int:
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+    seed_track = None
+    if not args.query:
+        pb = client.get_playback()
+        seed_track = pb.track if pb else None
+        if seed_track is None:
+            console.print("[yellow]Nothing is playing right now — pass a song/artist name, e.g. `spotdeck radio \"Daft Punk\"`.[/]")
+            return 1
+
+    try:
+        res = start_radio(
+            client,
+            track=seed_track,
+            query=args.query or "",
+            count=args.count,
+            use_external=not args.demo,
+            vibe_cfg=cfg.vibe,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Radio error:[/] {exc}")
+        return 1
+
+    if res.mode == "spotify-station":
+        console.print(f"[bold #1DB954]Spotify Radio started for:[/] {res.seed_label}")
+    else:
+        console.print(
+            f"[bold #1DB954]Radio ({res.mode}) started for {res.seed_label}[/] "
+            f"(queued {res.queued_count} tracks)."
+        )
+    return 0
+
+
+def cmd_like(args: argparse.Namespace, cfg: AppConfig) -> int:
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+    pb = client.get_playback()
+    if not pb or not pb.track:
+        console.print("[yellow]No track currently playing.[/]")
+        return 1
+    track = pb.track
+    try:
+        if args.remove:
+            client.remove_saved_tracks([track.id])
+            console.print(f"Removed '{track.name}' from Liked Songs.")
+        else:
+            client.save_tracks([track.id])
+            console.print(f"[bold #1DB954]Saved ♥ '{track.name}' — {track.artist_display} to Liked Songs![/]")
+    except Exception as exc:
+        console.print(f"[bold red]Like error:[/] {exc}")
+        return 1
     return 0
 
 
@@ -510,6 +574,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--export", default="", help="Export shareable HTML Wrapped report to path")
     p_stats.add_argument("--demo", action="store_true", help="Seed sample plays if DB is empty")
 
+    p_radio = sub.add_parser("radio", help="Go to Radio (Spotify station URI + DIY Seed Radio fallback)")
+    p_radio.add_argument("query", nargs="?", default="", help="Optional track/artist seed (defaults to currently playing)")
+    p_radio.add_argument("--count", type=int, default=8, help="Tracks to queue if DIY fallback runs")
+    p_radio.add_argument("--demo", action="store_true")
+
+    p_like = sub.add_parser("like", help="Save/remove currently playing track in Liked Songs")
+    p_like.add_argument("--remove", action="store_true", help="Remove from Liked Songs instead of saving")
+    p_like.add_argument("--demo", action="store_true")
+
     p_vibe = sub.add_parser("vibe", help="DIY Mood/Vibe Queue DJ (ListenBrainz/Last.fm/Ollama)")
     p_vibe.add_argument("prompt", help="Mood or vibe description (e.g. 'lofi coding')")
     p_vibe.add_argument("--count", type=int, default=6, help="Number of tracks (1-20)")
@@ -570,6 +643,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_daemon(args, cfg)
     if cmd == "stats":
         return cmd_stats(args, cfg)
+    if cmd == "radio":
+        return cmd_radio(args, cfg)
+    if cmd == "like":
+        return cmd_like(args, cfg)
     if cmd == "vibe":
         return cmd_vibe(args, cfg)
     if cmd == "playlist":

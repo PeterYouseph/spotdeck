@@ -27,14 +27,27 @@ from textual.widgets import (
 )
 
 from spotdeck.archiver import archive_playlist
-from spotdeck.art import AlbumArtRenderer
+from spotdeck.art import VISUAL_MODE_LABELS, VISUAL_MODES, AlbumArtRenderer
 from spotdeck.config import AppConfig, save_config
 from spotdeck.db import HistoryDB
 from spotdeck.flow import FlowStateEngine
 from spotdeck.librespot import LibrespotManager
 from spotdeck.lyrics import LyricsProvider, LyricsResult
-from spotdeck.playlists import bookmark_lyric_quote, deduplicate_playlist, sort_playlist
-from spotdeck.spotify import Device, PlaybackState, Playlist, SpotifyClientProtocol, Track
+from spotdeck.playlists import (
+    bookmark_lyric_quote,
+    copy_to_clipboard,
+    deduplicate_playlist,
+    sort_playlist,
+)
+from spotdeck.radio import start_radio
+from spotdeck.spotify import (
+    Device,
+    PlaybackState,
+    Playlist,
+    SpotifyAPIError,
+    SpotifyClientProtocol,
+    Track,
+)
 from spotdeck.tracker import ListeningTracker
 from spotdeck.vibe import generate_vibe_tracks
 from spotdeck.webplayer import WebPlayerServer
@@ -202,15 +215,20 @@ class SpotDeckApp(App[None]):
         margin-bottom: 1;
     }
 
-    #controls-row Button {
+    #controls-row Button, #track-actions-row Button {
         min-width: 7;
         padding: 0 1;
         margin-right: 1;
     }
 
-    .-ansi #controls-row Button {
+    .-ansi #controls-row Button, .-ansi #track-actions-row Button {
         min-width: 7;
         padding: 0;
+    }
+
+    #track-actions-row {
+        height: auto;
+        margin-bottom: 1;
     }
 
     #device-select {
@@ -316,6 +334,11 @@ class SpotDeckApp(App[None]):
         Binding("=", "vol_up", "Vol+", show=False),
         Binding("-", "vol_down", "Vol-"),
         Binding("k", "toggle_karaoke", "Karaoke"),
+        Binding("v", "cycle_visual_mode", "Visual"),
+        Binding("g", "go_to_radio", "Radio"),
+        Binding("h", "toggle_like", "Like"),
+        Binding("o", "go_to_album", "Album", show=False),
+        Binding("c", "copy_track_link", "CopyLink", show=False),
         Binding("b", "bookmark_lyric", "Quote", show=False),
         Binding("a", "queue_highlighted", "Queue", show=False),
         Binding("f", "toggle_flow", "Flow"),
@@ -361,7 +384,7 @@ class SpotDeckApp(App[None]):
         )
         self.flow = FlowStateEngine(config.flow, client, db=db)
         self.lyrics_provider = LyricsProvider(config.cache_dir, demo_mode=demo_mode)
-        self.art_renderer = AlbumArtRenderer(config.cache_dir)
+        self.art_renderer = AlbumArtRenderer(config.cache_dir, canvases_dir=config.canvases_dir)
         self.librespot = LibrespotManager(config.librespot)
         self.web_player = WebPlayerServer(
             token_getter=token_getter,
@@ -370,6 +393,11 @@ class SpotDeckApp(App[None]):
         self._audio_mode: str = "remote"
         self._karaoke_fullscreen: bool = False
         self._web_speaker_was_ready: bool = False
+        self._visual_mode: str = (
+            config.visual_mode if config.visual_mode in VISUAL_MODES else "art"
+        )
+        self._visual_frame_idx: int = 0
+        self._current_track_liked: bool = False
 
         self.register_theme(SPOTDECK_THEME)
         initial_theme = config.theme if config.theme in self.available_themes else "spotdeck"
@@ -410,6 +438,11 @@ class SpotDeckApp(App[None]):
                             yield Button(">|", id="btn-next")
                             yield Button("-", id="btn-vdown")
                             yield Button("+", id="btn-vup")
+                        with Horizontal(id="track-actions-row"):
+                            yield Button("♥ Like", id="btn-like")
+                            yield Button("Radio", id="btn-radio")
+                            yield Button("Album", id="btn-album")
+                            yield Button("Visual", id="btn-visual")
                         yield Label("Audio Mode:")
                         yield Select[str](
                             options=[
@@ -437,14 +470,17 @@ class SpotDeckApp(App[None]):
                             yield Static("UP NEXT QUEUE", classes="panel-title")
                             yield Static("Queue is empty.", id="queue-content")
 
-            with TabPane("2 · Search & Playlists", id="tab-search"):
+            with TabPane("2 · Search & Library", id="tab-search"):
                 with Vertical(classes="panel"):
-                    yield Static("SEARCH TRACKS (Dev Mode cap: 10 · Enter=Play · a=Queue)", classes="panel-title")
+                    yield Static("SEARCH & LIKED TRACKS (Enter=Play · a=Queue · g=Radio · h=Like)", classes="panel-title")
                     with Horizontal(id="search-bar"):
                         yield Input(placeholder="Search song, artist, or album...", id="search-input")
                         yield Button("Search", id="btn-search", variant="primary")
-                        yield Button("Play Selected", id="btn-play-search", variant="success")
+                        yield Button("Liked Songs", id="btn-load-liked")
+                        yield Button("Play", id="btn-play-search", variant="success")
                         yield Button("+ Queue", id="btn-queue-search")
+                        yield Button("Radio", id="btn-radio-search")
+                        yield Button("+ Playlist", id="btn-add-to-playlist")
                     with Horizontal(classes="inline-row"):
                         yield Input(
                             placeholder="DIY Vibe DJ (e.g. 'lofi coding', 'midnight synth')...",
@@ -455,6 +491,7 @@ class SpotDeckApp(App[None]):
                     yield Static("YOUR PLAYLISTS", classes="panel-title")
                     with Horizontal(classes="inline-row"):
                         yield Button("Play Selected Playlist", id="btn-play-playlist", variant="success")
+                        yield Button("Playlist Radio", id="btn-radio-playlist")
                         yield Button("Reload Playlists", id="btn-reload-playlists")
                     yield DataTable(id="playlists-table", cursor_type="row")
 
@@ -519,7 +556,7 @@ class SpotDeckApp(App[None]):
                         yield Static("Ready to archive, deduplicate, or sort playlists.", id="archive-status")
 
                     with Vertical(classes="panel"):
-                        yield Static("APPEARANCE & COLOR THEME (PRESS 't' ANYWHERE)", classes="panel-title")
+                        yield Static("APPEARANCE, THEME & VISUAL MODE ('t' Theme · 'v' Visual)", classes="panel-title")
                         theme_names = ["spotdeck"] + sorted(
                             k for k in self.available_themes if k != "spotdeck"
                         )
@@ -531,6 +568,14 @@ class SpotDeckApp(App[None]):
                                 id="theme-select",
                             )
                             yield Button("Next Theme (t)", id="btn-next-theme", variant="primary")
+                        with Horizontal(classes="inline-row"):
+                            yield Select[str](
+                                options=[(VISUAL_MODE_LABELS[m], m) for m in VISUAL_MODES],
+                                allow_blank=False,
+                                value=self._visual_mode,
+                                id="visual-mode-select",
+                            )
+                            yield Button("Cycle Visual (v)", id="btn-cycle-visual")
 
                     with Vertical(classes="panel"):
                         yield Static("AUDIO OUTPUT MODE (REMOTE vs OFFICIAL WEB SPEAKER)", classes="panel-title")
@@ -701,15 +746,40 @@ class SpotDeckApp(App[None]):
         self.set_timer(delay_seconds, self._poll_spotify)
 
     async def _load_track_extras(self, track: Track) -> None:
+        self._visual_frame_idx = 0
         art_text = await asyncio.to_thread(
-            self.art_renderer.render, track.image_url, f"{track.id}:{track.album}", 26, 11
+            self.art_renderer.render_mode_frame,
+            mode=self._visual_mode,
+            track_id=track.id,
+            image_url=track.image_url,
+            fallback_seed=f"{track.id}:{track.album}",
+            frame_idx=0,
+            is_playing=bool(self._playback and self._playback.is_playing),
+            width=26,
+            height_rows=11,
         )
         self.query_one("#album-art", Static).update(art_text)
+
+        try:
+            saved = await asyncio.to_thread(self.client.check_saved_tracks, [track.id])
+            self._current_track_liked = bool(saved and saved[0])
+        except Exception:
+            self._current_track_liked = False
+        self._render_like_button()
 
         self.query_one("#lyrics-content", Static).update("Fetching synced lyrics...")
         lyrics = await asyncio.to_thread(self.lyrics_provider.get_lyrics, track)
         self._current_lyrics = lyrics
         self._render_lyrics()
+
+    def _render_like_button(self) -> None:
+        btn = self.query_one("#btn-like", Button)
+        if self._current_track_liked:
+            btn.label = "♥ Liked"
+            btn.variant = "success"
+        else:
+            btn.label = "♡ Like"
+            btn.variant = "default"
 
     def _tick_ui_clock(self) -> None:
         if self._playback and self._playback.track:
@@ -725,6 +795,21 @@ class SpotDeckApp(App[None]):
                     self._playback.track.id, pos, self._playback.is_playing
                 )
             )
+            if self._visual_mode != "art":
+                if self._playback.is_playing:
+                    self._visual_frame_idx = (self._visual_frame_idx + 1) % 10_000
+                t = self._playback.track
+                frame_text = self.art_renderer.render_mode_frame(
+                    mode=self._visual_mode,
+                    track_id=t.id,
+                    image_url=t.image_url,
+                    fallback_seed=f"{t.id}:{t.album}",
+                    frame_idx=self._visual_frame_idx,
+                    is_playing=self._playback.is_playing,
+                    width=26,
+                    height_rows=11,
+                )
+                self.query_one("#album-art", Static).update(frame_text)
             if self._current_lyrics and self._current_lyrics.has_synced:
                 self._render_lyrics()
 
@@ -1068,6 +1153,213 @@ class SpotDeckApp(App[None]):
         nxt = ordered[(ordered.index(cur) + 1) % len(ordered)]
         self._apply_theme(nxt, persist=True)
 
+    def _apply_visual_mode(self, mode: str, persist: bool = True) -> None:
+        if mode not in VISUAL_MODES:
+            return
+        self._visual_mode = mode
+        self._visual_frame_idx = 0
+        self.config.visual_mode = mode
+        if persist and not self.demo_mode:
+            try:
+                save_config(self.config)
+            except OSError:
+                pass
+        try:
+            select = self.query_one("#visual-mode-select", Select)
+            with select.prevent(Select.Changed):
+                select.value = mode
+        except Exception:
+            pass
+        if self._playback and self._playback.track:
+            t = self._playback.track
+            frame = self.art_renderer.render_mode_frame(
+                mode=self._visual_mode,
+                track_id=t.id,
+                image_url=t.image_url,
+                fallback_seed=f"{t.id}:{t.album}",
+                frame_idx=0,
+                is_playing=self._playback.is_playing,
+                width=26,
+                height_rows=11,
+            )
+            self.query_one("#album-art", Static).update(frame)
+        self._set_status(f"Visual Mode: {VISUAL_MODE_LABELS.get(mode, mode)}")
+
+    def action_cycle_visual_mode(self) -> None:
+        if self._input_is_focused():
+            return
+        idx = VISUAL_MODES.index(self._visual_mode) if self._visual_mode in VISUAL_MODES else 0
+        nxt = VISUAL_MODES[(idx + 1) % len(VISUAL_MODES)]
+        self._apply_visual_mode(nxt, persist=True)
+
+    async def action_go_to_radio(self) -> None:
+        if self._input_is_focused():
+            return
+        active_tab = self.query_one("#main-tabs", TabbedContent).active
+        if active_tab == "tab-search" and self._search_tracks:
+            await self._start_radio_for_selected_search()
+            return
+        if not self._playback or not self._playback.track:
+            self._set_status("Play a track first to start Radio")
+            return
+        await self._run_radio(track=self._playback.track)
+
+    async def _run_radio(
+        self, *, track: Track | None = None, playlist: Playlist | None = None
+    ) -> None:
+        label = track.name if track else (playlist.name if playlist else "Radio")
+        self._set_status(f"Starting Radio for '{label}'...")
+        try:
+            res = await asyncio.to_thread(
+                start_radio,
+                self.client,
+                track=track,
+                playlist=playlist,
+                count=8,
+                use_external=not self.demo_mode,
+                vibe_cfg=self.config.vibe,
+            )
+            if res.mode == "spotify-station":
+                self._set_status(f"Spotify Radio started for {res.seed_label}")
+            else:
+                self._set_status(
+                    f"Radio ({res.mode}): queued {res.queued_count} tracks from {res.seed_label}"
+                )
+            await self._poll_spotify()
+            self._schedule_delayed_refresh(0.8)
+        except Exception as exc:
+            self._set_status(f"Radio failed: {exc}")
+
+    async def action_toggle_like(self) -> None:
+        if self._input_is_focused():
+            return
+        active_tab = self.query_one("#main-tabs", TabbedContent).active
+        if active_tab == "tab-search" and self._search_tracks:
+            table = self.query_one("#search-results", DataTable)
+            if table.cursor_row is not None and 0 <= table.cursor_row < len(self._search_tracks):
+                await self._toggle_like_track(self._search_tracks[table.cursor_row], is_current=False)
+                return
+        if not self._playback or not self._playback.track:
+            return
+        await self._toggle_like_track(self._playback.track, is_current=True)
+
+    async def _toggle_like_track(self, track: Track, *, is_current: bool) -> None:
+        try:
+            if is_current:
+                currently_liked = self._current_track_liked
+            else:
+                saved = await asyncio.to_thread(self.client.check_saved_tracks, [track.id])
+                currently_liked = bool(saved and saved[0])
+
+            if currently_liked:
+                await asyncio.to_thread(self.client.remove_saved_tracks, [track.id])
+                new_state = False
+                self._set_status(f"Removed '{track.name}' from Liked Songs")
+            else:
+                await asyncio.to_thread(self.client.save_tracks, [track.id])
+                new_state = True
+                self._set_status(f"Saved ♥ '{track.name}' to Liked Songs")
+
+            if self._playback and self._playback.track and self._playback.track.id == track.id:
+                self._current_track_liked = new_state
+                self._render_like_button()
+        except SpotifyAPIError as exc:
+            if exc.status_code == 403:
+                self._set_status("Re-run `spotdeck auth` once to grant Like/Unlike permission")
+            else:
+                self._set_status(f"Like failed: {exc}")
+        except Exception as exc:
+            self._set_status(f"Like failed: {exc}")
+
+    async def action_go_to_album(self) -> None:
+        if self._input_is_focused():
+            return
+        track = self._playback.track if self._playback else None
+        if not track:
+            self._set_status("No active track to open album")
+            return
+        if not track.album_id:
+            self._set_status(f"Album '{track.album}' ID unavailable")
+            return
+        try:
+            tracks = await asyncio.to_thread(self.client.get_album_tracks, track.album_id)
+            self._search_tracks = tracks
+            table = self.query_one("#search-results", DataTable)
+            table.clear()
+            for t in tracks:
+                table.add_row(t.name, t.artist_display, t.album, _fmt_ms(t.duration_ms), key=t.id)
+            self.query_one("#main-tabs", TabbedContent).active = "tab-search"
+            self._set_status(f"Album: '{track.album}' ({len(tracks)} tracks)")
+        except Exception as exc:
+            self._set_status(f"Go to Album failed: {exc}")
+
+    def action_copy_track_link(self) -> None:
+        if self._input_is_focused():
+            return
+        track = self._playback.track if self._playback else None
+        if not track or not track.share_url:
+            self._set_status("No Spotify link to copy")
+            return
+        copied = copy_to_clipboard(track.share_url)
+        prefix = "Copied to clipboard:" if copied else "Share URL:"
+        self._set_status(f"{prefix} {track.share_url}")
+
+    async def _load_liked_songs(self) -> None:
+        try:
+            tracks = await asyncio.to_thread(self.client.get_saved_tracks, 30)
+        except Exception as exc:
+            self._set_status(f"Could not load Liked Songs: {exc}")
+            return
+        self._search_tracks = tracks
+        table = self.query_one("#search-results", DataTable)
+        table.clear()
+        for t in tracks:
+            table.add_row(t.name, t.artist_display, t.album, _fmt_ms(t.duration_ms), key=t.id)
+        self._set_status(f"Loaded {len(tracks)} Liked Songs")
+
+    async def _start_radio_for_selected_search(self) -> None:
+        table = self.query_one("#search-results", DataTable)
+        if not self._search_tracks or table.cursor_row is None:
+            return
+        idx = table.cursor_row
+        if 0 <= idx < len(self._search_tracks):
+            await self._run_radio(track=self._search_tracks[idx])
+
+    async def _start_radio_for_selected_playlist(self) -> None:
+        table = self.query_one("#playlists-table", DataTable)
+        if not self._playlists or table.cursor_row is None:
+            return
+        idx = table.cursor_row
+        if 0 <= idx < len(self._playlists):
+            await self._run_radio(playlist=self._playlists[idx])
+
+    async def _add_track_to_selected_playlist(self) -> None:
+        pl_table = self.query_one("#playlists-table", DataTable)
+        if not self._playlists or pl_table.cursor_row is None:
+            self._set_status("Select a destination playlist first")
+            return
+        pl_idx = pl_table.cursor_row
+        if not (0 <= pl_idx < len(self._playlists)):
+            return
+        target_pl = self._playlists[pl_idx]
+
+        sr_table = self.query_one("#search-results", DataTable)
+        track: Track | None = None
+        if self._search_tracks and sr_table.cursor_row is not None and 0 <= sr_table.cursor_row < len(self._search_tracks):
+            track = self._search_tracks[sr_table.cursor_row]
+        elif self._playback and self._playback.track:
+            track = self._playback.track
+
+        if track is None or not track.uri:
+            self._set_status("Select or play a track to add to playlist")
+            return
+        try:
+            await asyncio.to_thread(self.client.add_items_to_playlist, target_pl.id, [track.uri])
+            await self._load_playlists()
+            self._set_status(f"Added '{track.name}' → '{target_pl.name}'")
+        except Exception as exc:
+            self._set_status(f"Add to playlist failed: {exc}")
+
     def action_toggle_web_speaker(self) -> None:
         if self._input_is_focused():
             return
@@ -1202,6 +1494,9 @@ class SpotDeckApp(App[None]):
         if event.select.id == "theme-select":
             self._apply_theme(str(event.value), persist=True)
             return
+        if event.select.id == "visual-mode-select":
+            self._apply_visual_mode(str(event.value), persist=True)
+            return
         if event.select.id == "audio-mode-select":
             self._set_audio_mode(str(event.value))
             return
@@ -1228,8 +1523,24 @@ class SpotDeckApp(App[None]):
             await self.action_vol_up()
         elif bid == "btn-vdown":
             await self.action_vol_down()
+        elif bid == "btn-like":
+            await self.action_toggle_like()
+        elif bid == "btn-radio":
+            await self.action_go_to_radio()
+        elif bid == "btn-album":
+            await self.action_go_to_album()
+        elif bid == "btn-visual":
+            self.action_cycle_visual_mode()
+        elif bid == "btn-copy":
+            self.action_copy_track_link()
         elif bid == "btn-search":
             await self._run_search()
+        elif bid == "btn-load-liked":
+            await self._load_liked_songs()
+        elif bid == "btn-radio-search":
+            await self._start_radio_for_selected_search()
+        elif bid == "btn-add-to-playlist":
+            await self._add_track_to_selected_playlist()
         elif bid == "btn-vibe-queue":
             await self._run_vibe_dj()
         elif bid == "btn-play-search":
@@ -1238,6 +1549,8 @@ class SpotDeckApp(App[None]):
             await self._play_selected_search(queue_only=True)
         elif bid == "btn-play-playlist":
             await self._play_selected_playlist()
+        elif bid == "btn-radio-playlist":
+            await self._start_radio_for_selected_playlist()
         elif bid == "btn-reload-playlists":
             await self._load_playlists()
         elif bid == "btn-stats-7":
@@ -1289,6 +1602,8 @@ class SpotDeckApp(App[None]):
             await self._run_playlist_tool("sort_artist")
         elif bid == "btn-next-theme":
             self.action_cycle_theme()
+        elif bid == "btn-cycle-visual":
+            self.action_cycle_visual_mode()
         elif bid == "btn-mode-remote":
             self._set_audio_mode("remote")
         elif bid == "btn-web-start":
