@@ -1,0 +1,96 @@
+"""Async Textual Pilot tests verifying SpotDeck TUI workflows in demo mode."""
+
+from pathlib import Path
+
+import pytest
+from textual.widgets import DataTable, Input, Static, TabbedContent
+
+from spotdeck.config import AppConfig
+from spotdeck.db import HistoryDB
+from spotdeck.spotify import DemoSpotifyClient
+from spotdeck.tui import SpotDeckApp
+
+
+@pytest.mark.asyncio
+async def test_tui_boots_controls_playback_searches_and_toggles_flow(tmp_path: Path) -> None:
+    cfg = AppConfig(poll_interval_seconds=60.0)
+    db = HistoryDB(tmp_path / "tui_history.db")
+    client = DemoSpotifyClient()
+
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=True,
+        open_web_speaker_browser=False,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+
+        # Cockpit loaded with demo track, lyrics, and seeded stats
+        title = str(app.query_one("#track-title", Static).render())
+        assert "Midnight Compile" in title
+
+        # Toggle play/pause with Space
+        await pilot.press("space")
+        await pilot.pause()
+        assert client.get_playback().is_playing is False
+
+        await pilot.press("space")
+        await pilot.pause()
+        assert client.get_playback().is_playing is True
+
+        # Next track with 'n'
+        await pilot.press("n")
+        await pilot.pause()
+        title_after = str(app.query_one("#track-title", Static).render())
+        assert "Lo-Fi Kernel Panic" in title_after
+
+        # Switch to Search tab ('/') and run a query
+        await pilot.press("/")
+        await pilot.pause()
+        assert app.query_one("#main-tabs", TabbedContent).active == "tab-search"
+        search_input = app.query_one("#search-input", Input)
+        search_input.value = "Green Build"
+        await pilot.press("enter")
+        await pilot.pause()
+        results_table = app.query_one("#search-results", DataTable)
+        assert results_table.row_count >= 1
+
+        # Press Escape to unfocus Input so single-key tab shortcuts work
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        assert app.query_one("#main-tabs", TabbedContent).active == "tab-stats"
+        stats_summary = str(app.query_one("#stats-summary", Static).render())
+        assert "Plays:" in stats_summary
+
+        # Switch to Flow & Tools tab and toggle Flow State ('f')
+        await pilot.press("4")
+        await pilot.pause()
+        assert app.query_one("#main-tabs", TabbedContent).active == "tab-flow"
+        await pilot.press("f")
+        await pilot.pause()
+        assert app.flow.enabled is True
+        flow_display = str(app.query_one("#flow-timer-display", Static).render())
+        assert "ON" in flow_display
+        assert "FOCUS" in flow_display
+
+        # Archive Discover Weekly from the UI button
+        await pilot.click("#btn-archive-now")
+        await pilot.pause()
+        arch_text = str(app.query_one("#archive-status", Static).render())
+        assert "Archived!" in arch_text
+
+        # Switch Audio Mode to Official Web Speaker right from the UI ('w')
+        await pilot.press("w")
+        await pilot.pause()
+        assert app.web_player.is_running is True
+        speaker_text = str(app.query_one("#speaker-diag", Static).render())
+        assert "Web Speaker (Official DRM)" in speaker_text
+
+        # Toggle back to Remote Control mode
+        await pilot.press("w")
+        await pilot.pause()
+        assert app.web_player.is_running is False
