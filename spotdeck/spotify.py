@@ -10,7 +10,6 @@ import httpx
 
 from spotdeck.auth import SpotifyAuthManager
 
-
 API_BASE = "https://api.spotify.com/v1"
 
 
@@ -155,14 +154,29 @@ class SpotifyClientProtocol(Protocol):
         self, name: str, description: str = "", public: bool = False
     ) -> Playlist: ...
     def add_items_to_playlist(self, playlist_id: str, uris: list[str]) -> None: ...
+    def replace_playlist_items(self, playlist_id: str, uris: list[str]) -> None: ...
 
 
 class SpotifyClient:
-    """Synchronous HTTP client for the 2026 Spotify Web API."""
+    """Synchronous HTTP client for the 2026 Spotify Web API with 429 Retry-After backoff."""
 
-    def __init__(self, auth: SpotifyAuthManager, timeout: float = 12.0) -> None:
+    def __init__(
+        self,
+        auth: SpotifyAuthManager,
+        timeout: float = 12.0,
+        max_retries: int = 3,
+        max_retry_wait: float = 10.0,
+    ) -> None:
         self.auth = auth
+        self.max_retries = max_retries
+        self.max_retry_wait = max_retry_wait
         self._http = httpx.Client(base_url=API_BASE, timeout=timeout)
+
+    def __enter__(self) -> "SpotifyClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def close(self) -> None:
         self._http.close()
@@ -175,11 +189,24 @@ class SpotifyClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
-        token = self.auth.get_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
-        resp = self._http.request(
-            method, path, params=params, json=json_body, headers=headers
-        )
+        attempt = 0
+        while True:
+            token = self.auth.get_access_token()
+            headers = {"Authorization": f"Bearer {token}"}
+            resp = self._http.request(
+                method, path, params=params, json=json_body, headers=headers
+            )
+            if resp.status_code == 429 and attempt < self.max_retries:
+                raw_wait = resp.headers.get("Retry-After", "1")
+                try:
+                    wait_sec = max(0.2, min(float(raw_wait), self.max_retry_wait))
+                except ValueError:
+                    wait_sec = 1.0
+                time.sleep(wait_sec)
+                attempt += 1
+                continue
+            break
+
         if resp.status_code == 204 or not resp.content:
             return None
         if resp.status_code >= 400:
@@ -389,6 +416,27 @@ class SpotifyClient:
                     )
                 else:
                     raise
+
+    def replace_playlist_items(self, playlist_id: str, uris: list[str]) -> None:
+        """Replace all items in a playlist using 2026 `PUT /playlists/{id}/items`."""
+        first_batch = uris[:100]
+        try:
+            self._request(
+                "PUT",
+                f"/playlists/{playlist_id}/items",
+                json_body={"uris": first_batch},
+            )
+        except SpotifyAPIError as exc:
+            if exc.status_code == 404:
+                self._request(
+                    "PUT",
+                    f"/playlists/{playlist_id}/tracks",
+                    json_body={"uris": first_batch},
+                )
+            else:
+                raise
+        if len(uris) > 100:
+            self.add_items_to_playlist(playlist_id, uris[100:])
 
 
 class DemoSpotifyClient:
@@ -665,3 +713,12 @@ class DemoSpotifyClient:
             if uri in by_uri:
                 tracks.append(by_uri[uri])
         pl.total_tracks = len(tracks)
+
+    def replace_playlist_items(self, playlist_id: str, uris: list[str]) -> None:
+        if playlist_id not in self._playlists:
+            return
+        pl, _ = self._playlists[playlist_id]
+        by_uri = {t.uri: t for t in self._catalog}
+        new_tracks = [by_uri[u] for u in uris if u in by_uri]
+        self._playlists[playlist_id] = (pl, new_tracks)
+        pl.total_tracks = len(new_tracks)
