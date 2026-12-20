@@ -5,6 +5,15 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+### Fixed
+- **ANSI Theme Crash (`ValueError: range() arg 3 must not be zero`)**: Fixed compact playback button sizing under Textual's `ansi-dark` and `ansi-light` themes (where extra button borders previously reduced content width to `0`), and migrated TUI CSS to Textual theme variables (`$background`, `$surface`, `$panel`, `$primary`, `$text`, `$text-muted`) with a registered signature `spotdeck` default theme.
+
+### Added
+- **Easy Theme Switching & Persistence**: Press `t` anywhere in the TUI to cycle themes, pick any theme from the **Appearance & Color Theme** dropdown in Tab 4, or launch with `spotdeck --theme <name>`. Your chosen theme is saved automatically to `~/.config/spotdeck/config.toml`.
+- **Cross-Platform Docs & CI**: Added Supported Platforms matrix (Linux distros, WSL2, macOS, Windows) to `README.md` and expanded CI to test on both Linux (`ubuntu-latest`) and macOS (`macos-latest`).
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
