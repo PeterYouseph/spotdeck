@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from datetime import datetime
 from typing import Any
 
@@ -417,6 +418,7 @@ class SpotDeckApp(App[None]):
         self._poll_count: int = 0
         self._extras_task: asyncio.Task[None] | None = None
         self._visual_warm_task: asyncio.Task[None] | None = None
+        self._delayed_refresh_timer: Any = None
         self._last_rendered_time_str: str = ""
         self._last_rendered_lyric_key: tuple[str, int, str] | None = None
         self._stats_days: int | None = 30
@@ -620,11 +622,12 @@ class SpotDeckApp(App[None]):
         self._refresh_flow_view()
         self._refresh_speaker_view()
 
-        # Run initial Spotify poll and playlists fetch concurrently so startup is instant
-        await asyncio.gather(
-            self._poll_spotify(force_devices=True, force_queue=True),
-            self._load_playlists(),
-        )
+        # Stagger initial calls slightly to avoid triggering Spotify 30s burst 429 limits
+        await self._poll_spotify(force_devices=True, force_queue=True)
+        if self.demo_mode:
+            await self._load_playlists()
+        else:
+            self.set_timer(0.8, lambda: asyncio.create_task(self._load_playlists()))
 
         self.set_interval(self.config.poll_interval_seconds, self._poll_spotify)
         self.set_interval(0.5, self._tick_ui_clock)
@@ -673,17 +676,80 @@ class SpotDeckApp(App[None]):
         self._status_message = f"{mode_tag}{flow_tag} · {msg}"
         self.query_one("#status-strip", Static).update(self._status_message)
 
+    def _is_rate_limited(self) -> float:
+        return float(getattr(self.client, "rate_limit_remaining", 0.0) or 0.0)
+
+    def _apply_local_playback(
+        self, state: PlaybackState | None, queue: list[Track] | None = None
+    ) -> None:
+        """Apply a PlaybackState (from Web API or local Web Speaker SDK) to the UI."""
+        self._playback = state
+        if queue is not None:
+            self._queue = self._resolve_effective_queue(queue, state)
+        else:
+            self._queue = self._resolve_effective_queue(self._queue, state)
+
+        committed = self.tracker.process_state(state)
+        if committed is not None:
+            self._refresh_stats_view()
+
+        self._render_playback()
+        self._render_queue()
+
+        if state and state.track and state.track.id != self._last_track_id:
+            self._last_track_id = state.track.id
+            if self._extras_task and not self._extras_task.done():
+                self._extras_task.cancel()
+            self._extras_task = asyncio.create_task(
+                self._load_track_extras(state.track)
+            )
+
     async def _poll_spotify(
         self, *, force_devices: bool = False, force_queue: bool = False
     ) -> None:
+        # Strict 429 cooldown check — NEVER send requests while rate limited
+        cooldown = self._is_rate_limited()
+        if cooldown > 0:
+            self._set_status(
+                f"Spotify rate-limit cooldown ({max(1, int(round(cooldown)))}s left) — pausing polls"
+            )
+            return
+
         if self._poll_in_flight:
             self._poll_pending = True
             return
         self._poll_in_flight = True
         try:
             self._poll_count += 1
+
+            # When Web Speaker is actively streaming live SDK state, skip redundant periodic Web API polls
+            if (
+                not force_devices
+                and not force_queue
+                and self.web_player.is_running
+                and self._poll_count % 3 != 0
+            ):
+                wp_live = self.web_player.status()
+                if wp_live.playback is not None and (time.time() - wp_live.last_heartbeat) < 20.0:
+                    return
+
+            # Adaptive idle slowdown: poll half as often when nothing is playing
+            if (
+                not force_devices
+                and not force_queue
+                and (self._playback is None or not self._playback.is_playing)
+                and self._poll_count % 2 == 0
+            ):
+                return
+
             try:
                 state = await asyncio.to_thread(self.client.get_playback)
+            except SpotifyAPIError as exc:
+                if exc.status_code == 429:
+                    self._set_status(exc.message)
+                else:
+                    self._set_status(f"API error: {exc}")
+                return
             except Exception as exc:
                 self._set_status(f"API error: {exc}")
                 return
@@ -694,7 +760,7 @@ class SpotDeckApp(App[None]):
             need_devices = (
                 force_devices
                 or not self._devices
-                or self._poll_count % 5 == 1
+                or self._poll_count % 6 == 1
                 or (state is not None and state.device is None)
             )
             wp_has_live_queue = bool(
@@ -702,69 +768,54 @@ class SpotDeckApp(App[None]):
             )
             need_queue = (
                 force_queue
-                or track_changed
-                or (not wp_has_live_queue and (not self._queue or self._poll_count % 4 == 1))
+                or (track_changed and not wp_has_live_queue)
+                or (not wp_has_live_queue and (not self._queue or self._poll_count % 5 == 1))
             )
 
             devices = self._devices
-            if need_devices:
+            if need_devices and self._is_rate_limited() <= 0:
                 try:
                     devices = await asyncio.to_thread(self.client.get_devices)
                 except Exception:
                     pass
 
             api_queue = self._queue
-            if need_queue:
+            if need_queue and self._is_rate_limited() <= 0:
                 try:
                     api_queue = await asyncio.to_thread(self.client.get_queue)
                 except Exception:
                     pass
 
-            self._playback = state
             self._devices = devices
-            self._queue = self._resolve_effective_queue(api_queue, state)
-
-            committed = self.tracker.process_state(state)
-            if committed is not None:
-                self._refresh_stats_view()
-
-            self._render_playback()
             self._render_devices()
-            self._render_queue()
+            self._apply_local_playback(state, api_queue)
+
             if self.web_player.is_running:
                 wp_st = self.web_player.status()
                 self._last_wp_heartbeat = wp_st.last_heartbeat
                 self._refresh_speaker_view()
                 if wp_st.ready and wp_st.device_id and not self._web_speaker_was_ready:
                     self._web_speaker_was_ready = True
-                    try:
-                        await asyncio.to_thread(
-                            self.client.transfer_playback, wp_st.device_id, True
-                        )
-                        self._set_status("Auto-connected to SpotDeck Web Speaker!")
-                    except Exception:
-                        self._set_status("SpotDeck Web Speaker ready in device list")
+                    if self._is_rate_limited() <= 0:
+                        try:
+                            await asyncio.to_thread(
+                                self.client.transfer_playback, wp_st.device_id, True
+                            )
+                            self._set_status("Auto-connected to SpotDeck Web Speaker!")
+                        except Exception:
+                            self._set_status("SpotDeck Web Speaker ready in device list")
                 elif not wp_st.ready:
                     self._web_speaker_was_ready = False
-
-            if track_changed and state and state.track:
-                self._last_track_id = state.track.id
-                if self._extras_task and not self._extras_task.done():
-                    self._extras_task.cancel()
-                self._extras_task = asyncio.create_task(
-                    self._load_track_extras(state.track)
-                )
 
             dev_name = state.device.name if (state and state.device) else "No active device"
             self._set_status(f"Device: {dev_name}")
         finally:
             self._poll_in_flight = False
-            if self._poll_pending:
+            if self._poll_pending and self._is_rate_limited() <= 0:
                 self._poll_pending = False
-                self.set_timer(
-                    0.15,
-                    lambda: asyncio.create_task(self._poll_spotify(force_queue=True)),
-                )
+                self._schedule_delayed_refresh(0.4)
+            else:
+                self._poll_pending = False
 
     async def _resolve_target_device_id(self) -> str | None:
         """Pick an active or available Spotify device so first-time Play never fails with 404."""
@@ -858,8 +909,15 @@ class SpotDeckApp(App[None]):
 
         return cleaned_api
 
-    def _schedule_delayed_refresh(self, delay_seconds: float = 0.6) -> None:
-        self.set_timer(
+    def _schedule_delayed_refresh(self, delay_seconds: float = 0.7) -> None:
+        if self._is_rate_limited() > 0:
+            return
+        if self._delayed_refresh_timer is not None:
+            try:
+                self._delayed_refresh_timer.stop()
+            except Exception:
+                pass
+        self._delayed_refresh_timer = self.set_timer(
             delay_seconds,
             lambda: asyncio.create_task(self._poll_spotify(force_queue=True)),
         )
@@ -967,15 +1025,24 @@ class SpotDeckApp(App[None]):
                 self._refresh_stats_view()
                 self._set_status(flow_st.last_action)
 
-        # React immediately when Web Speaker reports a track/queue change from the browser
+        # Update live cooldown countdown if rate limited
+        cooldown = self._is_rate_limited()
+        if cooldown > 0:
+            self._set_status(
+                f"Spotify rate-limit cooldown ({max(1, int(round(cooldown)))}s left) — pausing polls"
+            )
+
+        # React locally when Web Speaker pushes state/queue from the browser (0 Web API calls!)
         if self.web_player.is_running:
             wp_st = self.web_player.status()
             if wp_st.last_heartbeat > self._last_wp_heartbeat:
                 self._last_wp_heartbeat = wp_st.last_heartbeat
-                self._queue = self._resolve_effective_queue(self._queue, self._playback)
-                self._render_queue()
+                if wp_st.playback is not None:
+                    self._apply_local_playback(wp_st.playback, wp_st.next_tracks)
+                else:
+                    self._queue = self._resolve_effective_queue(self._queue, self._playback)
+                    self._render_queue()
                 self._refresh_speaker_view()
-                self._schedule_delayed_refresh(0.25)
 
     async def _warm_visual_mode(self, track: Track, mode: str) -> None:
         frame = await asyncio.to_thread(
@@ -1247,13 +1314,19 @@ class SpotDeckApp(App[None]):
         except Exception as exc:
             self._set_status(f"Playback toggle failed: {exc}")
 
+    async def _post_action_sync(self, *, force_queue: bool = False) -> None:
+        """Avoid double-polling Spotify Web API after user playback actions."""
+        if self.demo_mode:
+            await self._poll_spotify(force_queue=force_queue)
+        elif not self.web_player.is_running or not self.web_player.status().ready:
+            self._schedule_delayed_refresh(0.6)
+
     async def action_next_track(self) -> None:
         if self._input_is_focused():
             return
         try:
             await asyncio.to_thread(self.client.next_track)
-            await self._poll_spotify()
-            self._schedule_delayed_refresh(0.7)
+            await self._post_action_sync(force_queue=True)
         except Exception as exc:
             self._set_status(f"Next track failed: {exc}")
 
@@ -1262,8 +1335,7 @@ class SpotDeckApp(App[None]):
             return
         try:
             await asyncio.to_thread(self.client.previous_track)
-            await self._poll_spotify()
-            self._schedule_delayed_refresh(0.7)
+            await self._post_action_sync(force_queue=True)
         except Exception as exc:
             self._set_status(f"Previous track failed: {exc}")
 
@@ -1829,8 +1901,7 @@ class SpotDeckApp(App[None]):
                 else:
                     await self._play_with_device_fallback(uris=[track.uri])
                     self._set_status(f"Playing '{track.name}'")
-                await self._poll_spotify(force_queue=True)
-                self._schedule_delayed_refresh(0.7)
+                await self._post_action_sync(force_queue=True)
             except Exception as exc:
                 self._set_status(f"Playback action failed: {exc}")
 
@@ -1844,8 +1915,7 @@ class SpotDeckApp(App[None]):
             try:
                 await self._play_with_device_fallback(context_uri=pl.uri)
                 self._set_status(f"Playing playlist '{pl.name}'")
-                await self._poll_spotify(force_queue=True)
-                self._schedule_delayed_refresh(0.7)
+                await self._post_action_sync(force_queue=True)
             except Exception as exc:
                 self._set_status(f"Playlist playback failed: {exc}")
 
