@@ -1,0 +1,241 @@
+"""Configuration management for SpotDeck (XDG TOML config & local data paths)."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+
+
+def get_config_dir() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "spotdeck"
+
+
+def get_data_dir() -> Path:
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / "spotdeck"
+
+
+def get_cache_dir() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / "spotdeck"
+
+
+@dataclass
+class FlowConfig:
+    enabled_by_default: bool = False
+    focus_minutes: int = 25
+    short_break_minutes: int = 5
+    long_break_minutes: int = 15
+    cycles_before_long_break: int = 4
+    focus_playlist: str = ""
+    break_playlist: str = ""
+    focus_volume: int | None = None
+    break_volume: int | None = None
+    hook_tracks: dict[str, str] = field(
+        default_factory=lambda: {
+            "build-pass": "",
+            "build-fail": "",
+            "commit": "",
+        }
+    )
+
+
+@dataclass
+class ArchiverConfig:
+    source_playlist: str = "Discover Weekly"
+    archive_playlist: str = "Discover Weekly Archive"
+
+
+@dataclass
+class LibrespotConfig:
+    enabled: bool = False
+    device_name: str = "WSL-SpotDeck"
+    backend: str = "pulseaudio"
+    bitrate: int = 320
+    binary: str = "librespot"
+
+
+@dataclass
+class AppConfig:
+    client_id: str = ""
+    redirect_uri: str = DEFAULT_REDIRECT_URI
+    poll_interval_seconds: float = 3.0
+    daemon_poll_seconds: float = 10.0
+    skip_threshold_seconds: float = 30.0
+    skip_threshold_ratio: float = 0.4
+    flow: FlowConfig = field(default_factory=FlowConfig)
+    archiver: ArchiverConfig = field(default_factory=ArchiverConfig)
+    librespot: LibrespotConfig = field(default_factory=LibrespotConfig)
+
+    @property
+    def config_path(self) -> Path:
+        return get_config_dir() / "config.toml"
+
+    @property
+    def token_path(self) -> Path:
+        return get_data_dir() / "token.json"
+
+    @property
+    def db_path(self) -> Path:
+        return get_data_dir() / "history.db"
+
+    @property
+    def cache_dir(self) -> Path:
+        return get_cache_dir()
+
+
+def _toml_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _fmt_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return f'"{_toml_escape(str(value))}"'
+
+
+def render_config_toml(cfg: AppConfig) -> str:
+    lines: list[str] = [
+        "# SpotDeck configuration (zero-infra local WSL setup)",
+        f'client_id = {_fmt_value(cfg.client_id)}',
+        f'redirect_uri = {_fmt_value(cfg.redirect_uri)}',
+        f"poll_interval_seconds = {cfg.poll_interval_seconds}",
+        f"daemon_poll_seconds = {cfg.daemon_poll_seconds}",
+        f"skip_threshold_seconds = {cfg.skip_threshold_seconds}",
+        f"skip_threshold_ratio = {cfg.skip_threshold_ratio}",
+        "",
+        "[flow]",
+        f"enabled_by_default = {_fmt_value(cfg.flow.enabled_by_default)}",
+        f"focus_minutes = {cfg.flow.focus_minutes}",
+        f"short_break_minutes = {cfg.flow.short_break_minutes}",
+        f"long_break_minutes = {cfg.flow.long_break_minutes}",
+        f"cycles_before_long_break = {cfg.flow.cycles_before_long_break}",
+        f'focus_playlist = {_fmt_value(cfg.flow.focus_playlist)}',
+        f'break_playlist = {_fmt_value(cfg.flow.break_playlist)}',
+    ]
+    if cfg.flow.focus_volume is not None:
+        lines.append(f"focus_volume = {cfg.flow.focus_volume}")
+    if cfg.flow.break_volume is not None:
+        lines.append(f"break_volume = {cfg.flow.break_volume}")
+
+    lines.extend(["", "[flow.hook_tracks]"])
+    for event_name, target in sorted(cfg.flow.hook_tracks.items()):
+        lines.append(f'"{_toml_escape(event_name)}" = {_fmt_value(target)}')
+
+    lines.extend(
+        [
+            "",
+            "[archiver]",
+            f'source_playlist = {_fmt_value(cfg.archiver.source_playlist)}',
+            f'archive_playlist = {_fmt_value(cfg.archiver.archive_playlist)}',
+            "",
+            "[librespot]",
+            f"enabled = {_fmt_value(cfg.librespot.enabled)}",
+            f'device_name = {_fmt_value(cfg.librespot.device_name)}',
+            f'backend = {_fmt_value(cfg.librespot.backend)}',
+            f"bitrate = {cfg.librespot.bitrate}",
+            f'binary = {_fmt_value(cfg.librespot.binary)}',
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def load_config(path: Path | None = None) -> AppConfig:
+    cfg = AppConfig()
+    config_path = path or cfg.config_path
+    if config_path.exists():
+        raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        cfg.client_id = str(raw.get("client_id", cfg.client_id))
+        cfg.redirect_uri = str(raw.get("redirect_uri", cfg.redirect_uri))
+        cfg.poll_interval_seconds = float(
+            raw.get("poll_interval_seconds", cfg.poll_interval_seconds)
+        )
+        cfg.daemon_poll_seconds = float(
+            raw.get("daemon_poll_seconds", cfg.daemon_poll_seconds)
+        )
+        cfg.skip_threshold_seconds = float(
+            raw.get("skip_threshold_seconds", cfg.skip_threshold_seconds)
+        )
+        cfg.skip_threshold_ratio = float(
+            raw.get("skip_threshold_ratio", cfg.skip_threshold_ratio)
+        )
+
+        flow_raw = raw.get("flow", {})
+        if isinstance(flow_raw, dict):
+            cfg.flow.enabled_by_default = bool(
+                flow_raw.get("enabled_by_default", cfg.flow.enabled_by_default)
+            )
+            cfg.flow.focus_minutes = int(
+                flow_raw.get("focus_minutes", cfg.flow.focus_minutes)
+            )
+            cfg.flow.short_break_minutes = int(
+                flow_raw.get("short_break_minutes", cfg.flow.short_break_minutes)
+            )
+            cfg.flow.long_break_minutes = int(
+                flow_raw.get("long_break_minutes", cfg.flow.long_break_minutes)
+            )
+            cfg.flow.cycles_before_long_break = int(
+                flow_raw.get(
+                    "cycles_before_long_break", cfg.flow.cycles_before_long_break
+                )
+            )
+            cfg.flow.focus_playlist = str(
+                flow_raw.get("focus_playlist", cfg.flow.focus_playlist)
+            )
+            cfg.flow.break_playlist = str(
+                flow_raw.get("break_playlist", cfg.flow.break_playlist)
+            )
+            if "focus_volume" in flow_raw:
+                cfg.flow.focus_volume = int(flow_raw["focus_volume"])
+            if "break_volume" in flow_raw:
+                cfg.flow.break_volume = int(flow_raw["break_volume"])
+            hooks_raw = flow_raw.get("hook_tracks", {})
+            if isinstance(hooks_raw, dict):
+                cfg.flow.hook_tracks.update(
+                    {str(k): str(v) for k, v in hooks_raw.items()}
+                )
+
+        arch_raw = raw.get("archiver", {})
+        if isinstance(arch_raw, dict):
+            cfg.archiver.source_playlist = str(
+                arch_raw.get("source_playlist", cfg.archiver.source_playlist)
+            )
+            cfg.archiver.archive_playlist = str(
+                arch_raw.get("archive_playlist", cfg.archiver.archive_playlist)
+            )
+
+        ls_raw = raw.get("librespot", {})
+        if isinstance(ls_raw, dict):
+            cfg.librespot.enabled = bool(ls_raw.get("enabled", cfg.librespot.enabled))
+            cfg.librespot.device_name = str(
+                ls_raw.get("device_name", cfg.librespot.device_name)
+            )
+            cfg.librespot.backend = str(ls_raw.get("backend", cfg.librespot.backend))
+            cfg.librespot.bitrate = int(ls_raw.get("bitrate", cfg.librespot.bitrate))
+            cfg.librespot.binary = str(ls_raw.get("binary", cfg.librespot.binary))
+
+    # Environment variable override for convenience
+    env_client_id = os.environ.get("SPOTDECK_CLIENT_ID") or os.environ.get(
+        "SPOTIFY_CLIENT_ID"
+    )
+    if env_client_id:
+        cfg.client_id = env_client_id.strip()
+
+    return cfg
+
+
+def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
+    config_path = path or cfg.config_path
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(render_config_toml(cfg), encoding="utf-8")
+    return config_path
