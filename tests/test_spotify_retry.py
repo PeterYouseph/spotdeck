@@ -74,20 +74,24 @@ def test_spotify_client_enforces_cooldown_without_rearming_long_retry_after(
     sleeps: list[float] = []
     monkeypatch.setattr("spotdeck.spotify.time.sleep", lambda s: sleeps.append(s))
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         network_calls["n"] += 1
-        return httpx.Response(
-            429,
-            headers={"Retry-After": "45"},
-            json={"error": {"status": 429, "message": "Too many requests"}},
-        )
+        if request.url.path.startswith("/v1/me/player"):
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "45"},
+                json={"error": {"status": 429, "message": "Too many requests", "reason": "QUOTA_EXCEEDED"}},
+            )
+        if request.url.path.startswith("/v1/me/playlists"):
+            return httpx.Response(200, json={"items": [], "next": None})
+        return httpx.Response(200, json={"tracks": {"items": []}})
 
     with SpotifyClient(auth, max_retries=2, max_retry_wait=3.0) as client:
         client._http = httpx.Client(
             base_url="https://api.spotify.com/v1",
             transport=httpx.MockTransport(handler),
         )
-        # First call hits 429 with Retry-After=45 -> must NOT sleep/retry immediately!
+        # First /me/player call hits 429 with Retry-After=45 -> must NOT sleep/retry immediately!
         with pytest.raises(SpotifyAPIError) as exc1:
             client.get_devices()
         assert exc1.value.status_code == 429
@@ -96,8 +100,13 @@ def test_spotify_client_enforces_cooldown_without_rearming_long_retry_after(
         assert network_calls["n"] == 1
         assert client.rate_limit_remaining > 40.0
 
-        # Second call during cooldown must be blocked locally (0 extra network calls!)
+        # Second /me/player call during cooldown must be blocked locally (0 extra network calls!)
         with pytest.raises(SpotifyAPIError) as exc2:
             client.get_playback()
         assert exc2.value.status_code == 429
         assert network_calls["n"] == 1
+
+        # Independent buckets (/me/playlists and /search) MUST continue working!
+        assert client.get_user_playlists() == []
+        assert client.search_tracks("synth") == []
+        assert network_calls["n"] == 3

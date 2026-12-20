@@ -173,8 +173,33 @@ class SpotifyClientProtocol(Protocol):
     def get_album_tracks(self, album_id: str) -> list[Track]: ...
 
 
+def _rate_limit_bucket(path: str) -> str:
+    """Group Spotify endpoints into independent quota buckets."""
+    if path.startswith("/me/player"):
+        return "player"
+    if path.startswith("/me/playlists") or path.startswith("/playlists/"):
+        return "playlists"
+    if path.startswith("/me/tracks"):
+        return "library"
+    if path.startswith("/search"):
+        return "search"
+    return "general"
+
+
+def _fmt_cooldown(seconds: float) -> str:
+    total = max(1, int(round(seconds)))
+    if total >= 3600:
+        h, rem = divmod(total, 3600)
+        m = rem // 60
+        return f"{h}h {m:02d}m"
+    if total >= 60:
+        m, s = divmod(total, 60)
+        return f"{m}m {s:02d}s"
+    return f"{total}s"
+
+
 class SpotifyClient:
-    """Synchronous HTTP client for the 2026 Spotify Web API with strict 429 cooldown."""
+    """Synchronous HTTP client for the 2026 Spotify Web API with per-bucket 429 cooldown."""
 
     def __init__(
         self,
@@ -186,16 +211,19 @@ class SpotifyClient:
         self.auth = auth
         self.max_retries = max_retries
         self.max_retry_wait = max_retry_wait
-        self._rate_limited_until: float = 0.0
+        self._rate_limited_until: dict[str, float] = {}
         self._http = httpx.Client(
             base_url=API_BASE,
             timeout=timeout,
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=6),
         )
 
+    def bucket_cooldown_remaining(self, bucket: str = "player") -> float:
+        return max(0.0, self._rate_limited_until.get(bucket, 0.0) - time.time())
+
     @property
     def rate_limit_remaining(self) -> float:
-        return max(0.0, self._rate_limited_until - time.time())
+        return self.bucket_cooldown_remaining("player")
 
     def __enter__(self) -> "SpotifyClient":
         return self
@@ -214,13 +242,13 @@ class SpotifyClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
-        # Never hammer Spotify while inside a Retry-After cooldown (prevents re-arming 429s)
-        remaining = self.rate_limit_remaining
+        bucket = _rate_limit_bucket(path)
+        # Never hammer a bucket while inside its Retry-After cooldown
+        remaining = self.bucket_cooldown_remaining(bucket)
         if remaining > 0:
-            secs = max(1, int(round(remaining)))
             raise SpotifyAPIError(
                 429,
-                f"Rate limit cooldown ({secs}s left)",
+                f"Spotify '{bucket}' cooldown ({_fmt_cooldown(remaining)} left)",
                 retry_after=remaining,
             )
 
@@ -244,15 +272,13 @@ class SpotifyClient:
                     attempt += 1
                     continue
 
-                self._rate_limited_until = time.time() + retry_after
-                msg = f"Too many requests — pausing API for {int(round(retry_after))}s"
+                self._rate_limited_until[bucket] = time.time() + retry_after
+                wait_label = _fmt_cooldown(retry_after)
+                msg = f"Spotify '{bucket}' rate-limited ({wait_label})"
                 try:
                     err = resp.json().get("error", {})
                     if isinstance(err, dict) and err.get("reason") == "QUOTA_EXCEEDED":
-                        msg = (
-                            f"Spotify Dev Mode quota exceeded — pausing API for "
-                            f"{int(round(retry_after))}s"
-                        )
+                        msg = f"Spotify '{bucket}' quota reached ({wait_label} cooldown)"
                 except ValueError:
                     pass
                 raise SpotifyAPIError(429, msg, retry_after=retry_after)
