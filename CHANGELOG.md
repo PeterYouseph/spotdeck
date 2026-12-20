@@ -5,6 +5,19 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- **Cockpit Power Controls**: Keyboard seek (`[`/`]` ±10s), Shuffle (`s`), Repeat cycle (`l`), Fullscreen Karaoke mode (`k`), playback-reactive Unicode audio visualizer strip, and Markdown lyric quote bookmarking (`b` → `~/.local/share/spotdeck/quotes.md`).
+- **Search & Playlist Keyboard Flow**: Press `Enter` on any search result or playlist row to play immediately, or `a` to queue highlighted tracks.
+- **Auto-Select Official Web Speaker**: Automatically detects Web Playback SDK `ready` heartbeats and transfers playback smoothly.
+- **DIY Mood/Vibe Auto-Queue DJ** (`spotdeck vibe` & Tab 2): Free replacement for Spotify's removed `/recommendations` supporting MusicBrainz tags, optional Last.fm similar tracks, optional local Ollama LLMs, and built-in vibe expansions.
+- **Shareable "Own Your Wrapped" HTML Export** (`spotdeck stats --export wrapped.html` & Tab 3 button): XSS-safe, self-contained dark-mode Wrapped dashboard with 24h bar chart and skip-rate badge.
+- **Playlist Power-Tools** (`spotdeck playlist dedupe|sort|merge` & Tab 4 buttons): Deduplicate, sort by release date/artist/name/duration, or merge playlists using 2026 `/playlists/{id}/items` endpoints.
+- **WSL `systemd --user` Daemon Installer**: `spotdeck daemon --install-service` / `--uninstall-service` for auto-starting the local SQLite tracker on boot.
+- **Spotify API Resilience**: Automatic HTTP `429 Too Many Requests` `Retry-After` backoff with bounded retries.
+- **Open-Source Tooling**: Ruff linting + Mypy type-checking in CI, tag-triggered GitHub Release build workflow, issue/PR templates, and `scripts/capture_screenshots.py`.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

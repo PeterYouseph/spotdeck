@@ -18,11 +18,12 @@ Zero-infrastructure **WSL2 Terminal Spotify Cockpit** built for Spotify Premium 
 | ![Own Your Wrapped](docs/screenshots/03-wrapped.png) | ![Flow State and Tools](docs/screenshots/04-flow-and-tools.png) |
 
 ## Features
-- **Terminal Cockpit TUI (`spotdeck`)**: Truecolor Unicode album art, playback controls, device switcher, live synced karaoke lyrics via free [LRCLIB](https://lrclib.net), Up Next queue, and keyboard search/playlist browsing.
-- **24/7 Local Listening Tracker ("Own Your Wrapped")**: Logs every track play & skip into a local SQLite database (`~/.local/share/spotdeck/history.db`) from either the TUI or a headless daemon (`spotdeck daemon`). Includes skip rate, streaks, 24h activity heatmap, and top tracks/artists (`spotdeck stats`).
-- **Toggleable Flow State Auto-DJ**: Optional Pomodoro timer (press `f` in the TUI) that auto-switches your Spotify playlist/volume between Focus and Break phases, plus CLI/Git hooks (`spotdeck hook build-pass`, `spotdeck hook install-git`).
-- **Weekly Playlist Archiver**: Deduplicated playlist snapshots (e.g., `Discover Weekly` → `Discover Weekly Archive`) via `spotdeck archive` or cron (`spotdeck archive --cron`).
-- **Remote-Control First + Optional WSL Native Audio**: Works out of the box controlling Spotify on Windows/phone, with built-in diagnostics & launcher for `librespot` on WSLg (`spotdeck speaker`).
+- **Terminal Cockpit TUI (`spotdeck`)**: Truecolor Unicode album art, live playback-reactive visualizer strip, seek (`[`/`]`), shuffle (`s`), repeat (`l`), fullscreen karaoke (`k`), lyric quote bookmarks (`b`), synced lyrics via free [LRCLIB](https://lrclib.net), Up Next queue, and Enter-to-play search/playlists.
+- **DIY Mood/Vibe Auto-Queue DJ (`spotdeck vibe`)**: Zero-cost replacement for Spotify's removed `/recommendations` using MusicBrainz tags, optional Last.fm or local Ollama, and built-in mood seeds.
+- **24/7 Local Listening Tracker ("Own Your Wrapped")**: Logs every play & skip into local SQLite (`~/.local/share/spotdeck/history.db`) from the TUI or a `systemd --user` background daemon (`spotdeck daemon --install-service`), with terminal stats and shareable **HTML Wrapped export** (`spotdeck stats --export wrapped.html`).
+- **Toggleable Flow State Auto-DJ**: Optional Pomodoro timer (`f`) that auto-switches your Spotify playlist/volume between Focus and Break phases, plus CLI/Git hooks (`spotdeck hook build-pass`, `spotdeck hook install-git`).
+- **Playlist Archiver & Power-Tools**: Deduplicated weekly snapshots (`spotdeck archive`) plus in-place `dedupe`, `sort`, and `merge` (`spotdeck playlist`).
+- **Dual Audio Modes (UI-selectable)**: Switch between **Remote Control** and the embedded **Official-DRM Web Speaker** (`w` / `spotdeck --web-speaker`) right inside the TUI.
 
 ## Installation
 
@@ -70,17 +71,21 @@ In **Tab 1 (Cockpit)** or **Tab 4 (Flow & Tools)** — or by pressing `w` — yo
 
 ## Useful CLI Commands
 ```bash
-spotdeck                              # Launch Terminal Cockpit TUI
-spotdeck --web-speaker                # Launch TUI + Official-DRM Web Speaker
-spotdeck webplayer                    # Run standalone Official-DRM Web Speaker
-spotdeck --demo                       # Try full TUI with demo playback & lyrics
-spotdeck daemon                       # Background SQLite listening tracker
-spotdeck stats --days 30              # Terminal 'Own Your Wrapped' report
-spotdeck flow focus                   # Switch to focus playlist
-spotdeck hook build-pass              # Trigger configured hook track/playlist
-spotdeck hook install-git .           # Auto-trigger hook on git commit
-spotdeck archive                      # Snapshot Discover Weekly -> Archive
-spotdeck archive --cron               # Print Monday 9am cron job
+spotdeck                                       # Launch Terminal Cockpit TUI
+spotdeck --web-speaker                         # Launch TUI + Official-DRM Web Speaker
+spotdeck webplayer                             # Run standalone Official-DRM Web Speaker
+spotdeck --demo                                # Try full TUI with demo playback & lyrics
+spotdeck vibe "lofi coding" --queue            # Auto-queue tracks matching a mood/vibe
+spotdeck daemon                                # Background SQLite listening tracker
+spotdeck daemon --install-service              # Auto-start tracker via systemd --user
+spotdeck stats --days 30 --export wrapped.html # Terminal stats + shareable Wrapped HTML
+spotdeck flow focus                            # Switch to focus playlist
+spotdeck hook build-pass                       # Trigger configured hook track/playlist
+spotdeck hook install-git .                    # Auto-trigger hook on git commit
+spotdeck playlist dedupe "Discover Weekly"     # Remove duplicate tracks from a playlist
+spotdeck playlist sort "My Mix" --by artist    # Sort a playlist by release_date/artist/name
+spotdeck archive                               # Snapshot Discover Weekly -> Archive
+spotdeck archive --cron                        # Print Monday 9am cron job
 ```
 
 ## Keybindings (Inside TUI)
@@ -88,12 +93,16 @@ spotdeck archive --cron               # Print Monday 9am cron job
 | --- | --- |
 | `Space` | Play / Pause |
 | `n` / `p` | Next / Previous track |
+| `[` / `]` | Seek -10s / +10s |
+| `s` / `l` | Toggle Shuffle / Cycle Repeat (`off` → `all` → `track`) |
 | `+` / `-` | Volume up / down |
-| `/` | Jump to Search |
+| `k` | Toggle Fullscreen Synced Karaoke Lyrics |
+| `b` | Bookmark active lyric quote + timestamp to `quotes.md` |
+| `/` | Jump to Search (`Enter` plays row, `a` adds to queue) |
 | `f` | Toggle Flow State Pomodoro |
-| `1` `2` `3` `4` | Switch tabs (Cockpit / Search / Stats / Flow & Tools) |
-| `r` | Refresh |
 | `w` | Toggle Official-DRM Web Speaker |
+| `1` `2` `3` `4` | Switch tabs (Cockpit / Search / Stats / Flow & Tools) |
+| `r` / `Esc` | Refresh / Unfocus input |
 | `q` | Quit |
 
 ## Contributing & Versioning

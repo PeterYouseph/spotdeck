@@ -13,9 +13,8 @@ import httpx
 
 from spotdeck.spotify import Track
 
-
 LRCLIB_BASE = "https://lrclib.net/api"
-USER_AGENT = "SpotDeck/0.1.0 (https://github.com/PeterYouseph/spotdeck)"
+USER_AGENT = "SpotDeck/0.2.0 (https://github.com/PeterYouseph/spotdeck)"
 LRC_TAG_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
 
 

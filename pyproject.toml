@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "spotdeck"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-infra WSL Terminal Spotify Cockpit with synced lyrics, local SQLite listening tracker, Flow State Auto-DJ, and weekly playlist archiver."
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,6 +28,8 @@ Changelog = "https://github.com/PeterYouseph/spotdeck/blob/main/CHANGELOG.md"
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
 ]
 
 [project.scripts]
@@ -35,6 +37,20 @@ spotdeck = "spotdeck.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["spotdeck"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+ignore_missing_imports = true
+check_untyped_defs = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
