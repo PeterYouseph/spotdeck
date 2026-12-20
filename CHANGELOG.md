@@ -5,6 +5,13 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-20
+
+### Fixed
+- **Per-Bucket 429 Cooldown Isolation**: Spotify applies Dev Mode `QUOTA_EXCEEDED` limits per endpoint group (`player` vs `playlists` vs `library` vs `search`). Split `SpotifyClient`'s cooldown tracker into independent endpoint buckets so a `/me/player` cooldown no longer blocks Playlists, Liked Songs, Search, or Album browsing.
+- **Zero-Quota Local Web Speaker Playback Controls**: Added a local nonce-protected command bridge (`GET /api/commands`) between the TUI and Spotify's browser Web Playback SDK. When Web Speaker is active, Play/Pause, Next, Previous, Seek, and Volume execute directly in the SDK with **0 `/me/player` Web API calls**, periodic `/me/player` polling is skipped completely, and `SpotDeck Web Speaker` is populated into the device dropdown locally.
+- **Safe Live Poll Floor**: Enforced a minimum `8.0s` live polling interval (default `12.0s`) so older `config.toml` files (`3.0s`) cannot silently exhaust daily `/me/player` quotas.
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed
