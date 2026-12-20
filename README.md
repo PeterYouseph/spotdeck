@@ -3,11 +3,24 @@
 [![CI](https://github.com/PeterYouseph/spotdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/PeterYouseph/spotdeck/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1DB954.svg)](LICENSE)
 
-Zero-infrastructure **WSL2 Terminal Spotify Cockpit** built for Spotify Premium (2026 Web API compliant).
+Zero-infrastructure **Terminal Spotify Cockpit** for **Linux, WSL2, macOS, and Windows** — built for Spotify Premium (2026 Web API compliant).
 
 <p align="center">
   <img src="docs/screenshots/spotdeck-demo.gif" alt="SpotDeck Terminal UI Demo" width="900" />
 </p>
+
+## Supported Platforms
+
+SpotDeck is written in pure Python (`>=3.11`) with zero OS-locked dependencies. It works natively across Linux distributions as well as WSL2, macOS, and Windows:
+
+| Platform | TUI, Lyrics, Vibe DJ & SQLite Wrapped | Official-DRM Web Speaker & Remote Control | Background Auto-Start & Cron |
+| --- | :---: | :---: | --- |
+| **Linux** (Ubuntu, Debian, Fedora, Arch, openSUSE, NixOS, etc.) | Full | Full (Chrome / Firefox / Brave / Edge) | `systemd --user` (`--install-service`) & `cron` |
+| **Windows WSL2** (Ubuntu & other WSL distros) | Full | Full (automatic WSL2 loopback & Windows browser bridge) | `systemd --user` (when enabled in `/etc/wsl.conf`) & `cron` |
+| **macOS** | Full | Full | Run `spotdeck daemon` via `launchd` / `tmux` & `cron` |
+| **Windows (Native)** | Full (Windows Terminal recommended) | Full | Run `spotdeck daemon` in a terminal / Task Scheduler |
+
+> **Linux Tip:** On native Linux distros (Ubuntu, Fedora, Arch, etc.), `127.0.0.1` OAuth callbacks, browser opening, `systemd --user`, and `cron` work directly out of the box with zero extra configuration. For **Official-DRM Web Speaker**, make sure DRM/Widevine playback is enabled in your browser settings (enabled by default in Chrome/Edge; toggle *"Play DRM-controlled content"* in Firefox if needed).
 
 ## Screenshots
 
