@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -144,17 +145,30 @@ class SpotDeckApp(App[None]):
         padding: 0 2;
     }
 
+    #main-tabs {
+        height: 1fr;
+    }
+
+    #main-tabs ContentSwitcher {
+        height: 1fr;
+    }
+
+    TabPane {
+        height: 1fr;
+        padding: 0 1;
+    }
+
     .panel {
         border: round $panel-lighten-1;
         background: $surface;
-        padding: 1 2;
+        padding: 0 1;
         margin: 0 1 1 0;
     }
 
     .panel-title {
         color: $primary;
         text-style: bold;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
 
     #cockpit-grid {
@@ -162,18 +176,20 @@ class SpotDeckApp(App[None]):
     }
 
     #left-col {
-        width: 48;
-        min-width: 40;
+        width: 46;
+        min-width: 34;
+        height: 1fr;
     }
 
     #right-col {
         width: 1fr;
+        height: 1fr;
     }
 
     #album-art {
-        height: 12;
+        height: 10;
         content-align: center middle;
-        margin-bottom: 1;
+        margin: 1 0;
     }
 
     #track-title {
@@ -187,12 +203,12 @@ class SpotDeckApp(App[None]):
 
     #track-album {
         color: $text-muted;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
 
     #progress-row {
         height: 1;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
 
     #progress-bar {
@@ -200,44 +216,50 @@ class SpotDeckApp(App[None]):
     }
 
     #time-label {
-        width: 15;
+        width: 14;
         text-align: right;
         color: $text-muted;
     }
 
     #visualizer-strip {
         height: 1;
-        margin-bottom: 1;
+        margin-bottom: 0;
         content-align: center middle;
     }
 
     #controls-row {
         height: auto;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
 
     #controls-row Button, #track-actions-row Button {
-        min-width: 7;
-        padding: 0 1;
+        width: 1fr;
+        min-width: 5;
+        padding: 0;
         margin-right: 1;
     }
 
+    #btn-vup, #btn-visual {
+        margin-right: 0;
+    }
+
     .-ansi #controls-row Button, .-ansi #track-actions-row Button {
-        min-width: 7;
+        min-width: 5;
         padding: 0;
     }
 
     #track-actions-row {
         height: auto;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
 
     #device-select {
-        margin-top: 1;
+        margin-top: 0;
     }
 
     #lyrics-panel {
         height: 2fr;
+        min-height: 7;
     }
 
     #lyrics-scroll {
@@ -246,29 +268,41 @@ class SpotDeckApp(App[None]):
 
     #queue-panel {
         height: 1fr;
+        min-height: 5;
     }
 
-    #search-bar {
+    #search-scroll, #stats-scroll, #flow-scroll {
+        height: 1fr;
+    }
+
+    #search-bar, #search-actions {
         height: auto;
         margin-bottom: 1;
     }
 
-    #search-input {
+    #search-bar Input {
         width: 1fr;
+        margin-right: 1;
+    }
+
+    #search-bar Button, #search-actions Button {
+        min-width: 8;
+        padding: 0 1;
         margin-right: 1;
     }
 
     #search-results {
         height: 8;
+        min-height: 5;
         margin-bottom: 1;
     }
 
     #playlists-table {
-        height: 1fr;
-        min-height: 6;
+        height: 8;
+        min-height: 5;
     }
 
-    #tab-flow .panel {
+    #tab-search .panel, #tab-stats .panel, #tab-flow .panel {
         height: auto;
     }
 
@@ -278,6 +312,8 @@ class SpotDeckApp(App[None]):
     }
 
     #stats-controls Button {
+        min-width: 6;
+        padding: 0 1;
         margin-right: 1;
     }
 
@@ -286,17 +322,20 @@ class SpotDeckApp(App[None]):
     }
 
     #stats-tables {
-        height: 1fr;
+        height: auto;
+        min-height: 8;
     }
 
     #top-tracks-table, #top-artists-table {
         width: 1fr;
-        height: 1fr;
+        height: 8;
+        min-height: 6;
         margin-right: 1;
     }
 
     #recent-plays-table {
-        height: 10;
+        height: 9;
+        min-height: 5;
         margin-top: 1;
     }
 
@@ -317,7 +356,97 @@ class SpotDeckApp(App[None]):
     }
 
     .inline-row Button {
+        min-width: 6;
+        padding: 0 1;
         margin-right: 1;
+    }
+
+    /* Responsive breakpoints applied dynamically on resize */
+    .-narrow .panel {
+        padding: 0 1;
+        margin: 0 0 1 0;
+    }
+
+    .-narrow #left-col {
+        width: 39;
+        min-width: 34;
+    }
+
+    .-narrow #stats-tables {
+        layout: vertical;
+        height: auto;
+    }
+
+    .-narrow #top-tracks-table, .-narrow #top-artists-table {
+        width: 1fr;
+        height: 7;
+        margin-right: 0;
+        margin-bottom: 1;
+    }
+
+    .-ultra-narrow #cockpit-grid {
+        layout: vertical;
+        overflow-y: auto;
+    }
+
+    .-ultra-narrow #left-col {
+        width: 1fr;
+        height: auto;
+        min-width: 0;
+    }
+
+    .-ultra-narrow #right-col {
+        width: 1fr;
+        height: auto;
+    }
+
+    .-ultra-narrow #lyrics-panel {
+        height: 10;
+    }
+
+    .-ultra-narrow #queue-panel {
+        height: 7;
+    }
+
+    .-short Button {
+        height: 1;
+        border: none;
+        padding: 0 1;
+    }
+
+    .-short #controls-row Button, .-short #track-actions-row Button {
+        padding: 0;
+    }
+
+    .-ansi.-short Button {
+        min-width: 5;
+        padding: 0 1;
+        border: none;
+    }
+
+    .-ansi.-short #controls-row Button, .-ansi.-short #track-actions-row Button {
+        padding: 0;
+    }
+
+    .-short #album-art {
+        margin: 0;
+    }
+
+    .-short .panel {
+        padding: 0 1;
+        margin: 0 0 1 0;
+    }
+
+    .-short .panel-title {
+        margin-bottom: 0;
+    }
+
+    .-short #track-album, .-short #progress-row, .-short #visualizer-strip, .-short #controls-row, .-short #track-actions-row {
+        margin-bottom: 0;
+    }
+
+    .-short #search-results, .-short #playlists-table {
+        height: 6;
     }
     """
 
@@ -399,6 +528,7 @@ class SpotDeckApp(App[None]):
         )
         self._visual_frame_idx: int = 0
         self._current_track_liked: bool = False
+        self._art_size: tuple[int, int] = (26, 10)
 
         self.register_theme(SPOTDECK_THEME)
         initial_theme = config.theme if config.theme in self.available_themes else "spotdeck"
@@ -431,7 +561,7 @@ class SpotDeckApp(App[None]):
         with TabbedContent(id="main-tabs"):
             with TabPane("1 · Cockpit", id="tab-cockpit"):
                 with Horizontal(id="cockpit-grid"):
-                    with Vertical(id="left-col", classes="panel"):
+                    with VerticalScroll(id="left-col", classes="panel"):
                         yield Static("NOW PLAYING", classes="panel-title")
                         yield Static("", id="album-art")
                         yield Static("No track playing", id="track-title")
@@ -443,12 +573,12 @@ class SpotDeckApp(App[None]):
                         yield Static("", id="visualizer-strip")
                         with Horizontal(id="controls-row"):
                             yield Button("|<", id="btn-prev")
-                            yield Button("▶ / ||", id="btn-play", variant="success")
+                            yield Button("▶‖", id="btn-play", variant="success")
                             yield Button(">|", id="btn-next")
                             yield Button("-", id="btn-vdown")
                             yield Button("+", id="btn-vup")
                         with Horizontal(id="track-actions-row"):
-                            yield Button("♥ Like", id="btn-like")
+                            yield Button("♡ Like", id="btn-like")
                             yield Button("Radio", id="btn-radio")
                             yield Button("Album", id="btn-album")
                             yield Button("Visual", id="btn-visual")
@@ -479,57 +609,60 @@ class SpotDeckApp(App[None]):
                             yield Static("UP NEXT QUEUE", classes="panel-title")
                             yield Static("Queue is empty.", id="queue-content")
 
-            with TabPane("2 · Search & Library", id="tab-search"):
-                with Vertical(classes="panel"):
-                    yield Static("SEARCH & LIKED TRACKS (Enter=Play · a=Queue · g=Radio · h=Like)", classes="panel-title")
-                    with Horizontal(id="search-bar"):
-                        yield Input(placeholder="Search song, artist, or album...", id="search-input")
-                        yield Button("Search", id="btn-search", variant="primary")
-                        yield Button("Liked Songs", id="btn-load-liked")
-                        yield Button("Play", id="btn-play-search", variant="success")
-                        yield Button("+ Queue", id="btn-queue-search")
-                        yield Button("Radio", id="btn-radio-search")
-                        yield Button("+ Playlist", id="btn-add-to-playlist")
-                    with Horizontal(classes="inline-row"):
-                        yield Input(
-                            placeholder="DIY Vibe DJ (e.g. 'lofi coding', 'midnight synth')...",
-                            id="vibe-input",
-                        )
-                        yield Button("Auto-Queue Vibe", id="btn-vibe-queue", variant="primary")
-                    yield DataTable(id="search-results", cursor_type="row")
-                    yield Static("YOUR PLAYLISTS", classes="panel-title")
-                    with Horizontal(classes="inline-row"):
-                        yield Button("Play Selected Playlist", id="btn-play-playlist", variant="success")
-                        yield Button("Playlist Radio", id="btn-radio-playlist")
-                        yield Button("Reload Playlists", id="btn-reload-playlists")
-                    yield DataTable(id="playlists-table", cursor_type="row")
+            with TabPane("2 · Library", id="tab-search"):
+                with VerticalScroll(id="search-scroll"):
+                    with Vertical(classes="panel"):
+                        yield Static("SEARCH & LIKED TRACKS (Enter=Play · a=Queue · g=Radio · h=Like)", classes="panel-title")
+                        with Horizontal(id="search-bar"):
+                            yield Input(placeholder="Search song, artist, or album...", id="search-input")
+                            yield Button("Search", id="btn-search", variant="primary")
+                            yield Button("Liked", id="btn-load-liked")
+                        with Horizontal(id="search-actions"):
+                            yield Button("Play", id="btn-play-search", variant="success")
+                            yield Button("+ Queue", id="btn-queue-search")
+                            yield Button("Radio", id="btn-radio-search")
+                            yield Button("+ Playlist", id="btn-add-to-playlist")
+                        with Horizontal(classes="inline-row"):
+                            yield Input(
+                                placeholder="DIY Vibe DJ (e.g. 'lofi coding', 'midnight synth')...",
+                                id="vibe-input",
+                            )
+                            yield Button("Vibe Queue", id="btn-vibe-queue", variant="primary")
+                        yield DataTable(id="search-results", cursor_type="row")
+                        yield Static("YOUR PLAYLISTS", classes="panel-title")
+                        with Horizontal(classes="inline-row"):
+                            yield Button("Play Playlist", id="btn-play-playlist", variant="success")
+                            yield Button("Playlist Radio", id="btn-radio-playlist")
+                            yield Button("Reload", id="btn-reload-playlists")
+                        yield DataTable(id="playlists-table", cursor_type="row")
 
-            with TabPane("3 · Own Your Wrapped", id="tab-stats"):
-                with Vertical(classes="panel"):
-                    with Horizontal(id="stats-controls"):
-                        yield Button("7 Days", id="btn-stats-7")
-                        yield Button("30 Days", id="btn-stats-30", variant="primary")
-                        yield Button("All Time", id="btn-stats-all")
-                        yield Button("Refresh Stats", id="btn-stats-refresh")
-                        yield Button("Export HTML", id="btn-stats-export", variant="success")
-                    yield Static("Loading local SQLite listening stats...", id="stats-summary")
-                    yield Static("", id="stats-heatmap")
-                    with Horizontal(id="stats-tables"):
-                        yield DataTable(id="top-tracks-table")
-                        yield DataTable(id="top-artists-table")
-                    yield Static("RECENTLY LOGGED PLAYS", classes="panel-title")
-                    yield DataTable(id="recent-plays-table")
+            with TabPane("3 · Wrapped", id="tab-stats"):
+                with VerticalScroll(id="stats-scroll"):
+                    with Vertical(classes="panel"):
+                        with Horizontal(id="stats-controls"):
+                            yield Button("7d", id="btn-stats-7")
+                            yield Button("30d", id="btn-stats-30", variant="primary")
+                            yield Button("All", id="btn-stats-all")
+                            yield Button("Refresh", id="btn-stats-refresh")
+                            yield Button("Export HTML", id="btn-stats-export", variant="success")
+                        yield Static("Loading local SQLite listening stats...", id="stats-summary")
+                        yield Static("", id="stats-heatmap")
+                        with Horizontal(id="stats-tables"):
+                            yield DataTable(id="top-tracks-table")
+                            yield DataTable(id="top-artists-table")
+                        yield Static("RECENTLY LOGGED PLAYS", classes="panel-title")
+                        yield DataTable(id="recent-plays-table")
 
-            with TabPane("4 · Flow State & Tools", id="tab-flow"):
-                with VerticalScroll():
+            with TabPane("4 · Flow & Tools", id="tab-flow"):
+                with VerticalScroll(id="flow-scroll"):
                     with Vertical(classes="panel"):
                         yield Static("FLOW STATE AUTO-DJ (OPTIONAL POMODORO)", classes="panel-title")
                         yield Static("IDLE · 00:00 · Cycles: 0", id="flow-timer-display")
                         yield Static("Press 'f' anywhere or click below to toggle Flow State.", id="flow-action-log")
                         with Horizontal(classes="inline-row"):
-                            yield Button("Toggle Flow (f)", id="btn-flow-toggle", variant="success")
-                            yield Button("Start Focus", id="btn-flow-focus")
-                            yield Button("Take Break", id="btn-flow-break")
+                            yield Button("Toggle (f)", id="btn-flow-toggle", variant="success")
+                            yield Button("Focus", id="btn-flow-focus")
+                            yield Button("Break", id="btn-flow-break")
                             yield Button("Stop", id="btn-flow-stop", variant="error")
                         with Horizontal(classes="inline-row"):
                             yield Input(
@@ -542,7 +675,7 @@ class SpotDeckApp(App[None]):
                                 placeholder="Break playlist name or URI (e.g. Pomodoro Break Vibes)",
                                 id="input-break-pl",
                             )
-                            yield Button("Save Presets", id="btn-save-flow", variant="primary")
+                            yield Button("Save", id="btn-save-flow", variant="primary")
 
                     with Vertical(classes="panel"):
                         yield Static("WEEKLY PLAYLIST ARCHIVER & POWER-TOOLS", classes="panel-title")
@@ -557,11 +690,11 @@ class SpotDeckApp(App[None]):
                                 placeholder="Archive target (e.g. Discover Weekly Archive)",
                                 id="input-arch-dst",
                             )
-                            yield Button("Archive Now", id="btn-archive-now", variant="success")
+                            yield Button("Archive", id="btn-archive-now", variant="success")
                         with Horizontal(classes="inline-row"):
-                            yield Button("Deduplicate Source", id="btn-pl-dedupe")
-                            yield Button("Sort Source by Date", id="btn-pl-sort-date")
-                            yield Button("Sort Source by Artist", id="btn-pl-sort-artist")
+                            yield Button("Dedupe", id="btn-pl-dedupe")
+                            yield Button("Sort Date", id="btn-pl-sort-date")
+                            yield Button("Sort Artist", id="btn-pl-sort-artist")
                         yield Static("Ready to archive, deduplicate, or sort playlists.", id="archive-status")
 
                     with Vertical(classes="panel"):
@@ -590,17 +723,18 @@ class SpotDeckApp(App[None]):
                         yield Static("AUDIO OUTPUT MODE (REMOTE vs OFFICIAL WEB SPEAKER)", classes="panel-title")
                         yield Static("", id="speaker-diag")
                         with Horizontal(classes="inline-row"):
-                            yield Button("Remote Control Mode", id="btn-mode-remote")
-                            yield Button("Start Web Speaker (DRM)", id="btn-web-start", variant="success")
-                            yield Button("Stop Web Speaker", id="btn-web-stop")
+                            yield Button("Remote", id="btn-mode-remote")
+                            yield Button("Web Speaker", id="btn-web-start", variant="success")
+                            yield Button("Stop Web", id="btn-web-stop")
                         with Horizontal(classes="inline-row"):
-                            yield Button("Advanced: Start go-librespot", id="btn-speaker-start")
-                            yield Button("Stop go-librespot", id="btn-speaker-stop")
+                            yield Button("Start librespot", id="btn-speaker-start")
+                            yield Button("Stop librespot", id="btn-speaker-stop")
 
         yield Footer()
 
     async def on_mount(self) -> None:
         self._init_tables()
+        self._apply_responsive_layout(self.size.width, self.size.height)
         if self.demo_mode:
             self.db.seed_demo_data_if_empty()
             if not self.config.flow.focus_playlist:
@@ -652,6 +786,73 @@ class SpotDeckApp(App[None]):
                 self.client.close()
             except Exception:
                 pass
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout(event.size.width, event.size.height)
+
+    def _compute_art_size(self, width: int, height: int) -> tuple[int, int]:
+        if height < 21:
+            return (0, 0)
+        if width < 95 or height < 28:
+            return (14, 5)
+        if width < 114 or height < 36:
+            return (20, 8)
+        return (26, 10)
+
+    def _apply_responsive_layout(self, width: int, height: int) -> None:
+        """Apply responsive CSS classes and scale album art to fit any terminal window."""
+        self.screen.set_class(width < 102, "-narrow")
+        self.screen.set_class(width < 76, "-ultra-narrow")
+        self.screen.set_class(height < 34, "-short")
+
+        try:
+            self._render_like_button(width=width)
+        except Exception:
+            pass
+
+        new_art_size = self._compute_art_size(width, height)
+        try:
+            art_widget = self.query_one("#album-art", Static)
+        except Exception:
+            self._art_size = new_art_size
+            return
+        if new_art_size == (0, 0):
+            art_widget.display = False
+        else:
+            art_widget.display = True
+            art_widget.styles.height = new_art_size[1]
+
+        if new_art_size != self._art_size:
+            self._art_size = new_art_size
+            if new_art_size != (0, 0) and self._playback and self._playback.track:
+                t = self._playback.track
+                seed = f"{t.id}:{t.album}"
+                if self.art_renderer.has_cached_mode(
+                    mode=self._visual_mode,
+                    track_id=t.id,
+                    image_url=t.image_url,
+                    fallback_seed=seed,
+                    width=new_art_size[0],
+                    height_rows=new_art_size[1],
+                ):
+                    art_widget.update(
+                        self.art_renderer.render_mode_frame(
+                            mode=self._visual_mode,
+                            track_id=t.id,
+                            image_url=t.image_url,
+                            fallback_seed=seed,
+                            frame_idx=self._visual_frame_idx,
+                            is_playing=self._playback.is_playing,
+                            width=new_art_size[0],
+                            height_rows=new_art_size[1],
+                        )
+                    )
+                else:
+                    if self._visual_warm_task and not self._visual_warm_task.done():
+                        self._visual_warm_task.cancel()
+                    self._visual_warm_task = asyncio.create_task(
+                        self._warm_visual_mode(t, self._visual_mode)
+                    )
 
     def _init_tables(self) -> None:
         sr = self.query_one("#search-results", DataTable)
@@ -940,6 +1141,9 @@ class SpotDeckApp(App[None]):
         self.query_one("#lyrics-content", Static).update("Fetching synced lyrics...")
 
         async def _fetch_art() -> Text:
+            aw, ah = self._art_size
+            if aw <= 0 or ah <= 0:
+                return Text("")
             return await asyncio.to_thread(
                 self.art_renderer.render_mode_frame,
                 mode=self._visual_mode,
@@ -948,8 +1152,8 @@ class SpotDeckApp(App[None]):
                 fallback_seed=f"{track.id}:{track.album}",
                 frame_idx=0,
                 is_playing=bool(self._playback and self._playback.is_playing),
-                width=26,
-                height_rows=11,
+                width=aw,
+                height_rows=ah,
             )
 
         async def _fetch_liked() -> bool:
@@ -975,13 +1179,15 @@ class SpotDeckApp(App[None]):
         self._current_lyrics = lyrics
         self._render_lyrics(force=True)
 
-    def _render_like_button(self) -> None:
+    def _render_like_button(self, width: int | None = None) -> None:
         btn = self.query_one("#btn-like", Button)
+        w = self.size.width if width is None else width
+        compact = w < 102
         if self._current_track_liked:
-            btn.label = "♥ Liked"
+            btn.label = "♥" if compact else "♥ Liked"
             btn.variant = "success"
         else:
-            btn.label = "♡ Like"
+            btn.label = "♡" if compact else "♡ Like"
             btn.variant = "default"
 
     def _tick_ui_clock(self) -> None:
@@ -999,7 +1205,8 @@ class SpotDeckApp(App[None]):
             self.query_one("#visualizer-strip", Static).update(
                 _render_visualizer(t.id, pos, self._playback.is_playing)
             )
-            if self._visual_mode != "art":
+            if self._visual_mode != "art" and self._art_size != (0, 0):
+                aw, ah = self._art_size
                 if self._playback.is_playing:
                     self._visual_frame_idx = (self._visual_frame_idx + 1) % 10_000
                 seed = f"{t.id}:{t.album}"
@@ -1008,8 +1215,8 @@ class SpotDeckApp(App[None]):
                     track_id=t.id,
                     image_url=t.image_url,
                     fallback_seed=seed,
-                    width=26,
-                    height_rows=11,
+                    width=aw,
+                    height_rows=ah,
                 ):
                     frame_text = self.art_renderer.render_mode_frame(
                         mode=self._visual_mode,
@@ -1018,8 +1225,8 @@ class SpotDeckApp(App[None]):
                         fallback_seed=seed,
                         frame_idx=self._visual_frame_idx,
                         is_playing=self._playback.is_playing,
-                        width=26,
-                        height_rows=11,
+                        width=aw,
+                        height_rows=ah,
                     )
                     self.query_one("#album-art", Static).update(frame_text)
                 elif not self._visual_warm_task or self._visual_warm_task.done():
@@ -1071,6 +1278,9 @@ class SpotDeckApp(App[None]):
                 self._refresh_speaker_view()
 
     async def _warm_visual_mode(self, track: Track, mode: str) -> None:
+        aw, ah = self._art_size
+        if aw <= 0 or ah <= 0:
+            return
         frame = await asyncio.to_thread(
             self.art_renderer.render_mode_frame,
             mode=mode,
@@ -1079,8 +1289,8 @@ class SpotDeckApp(App[None]):
             fallback_seed=f"{track.id}:{track.album}",
             frame_idx=0,
             is_playing=bool(self._playback and self._playback.is_playing),
-            width=26,
-            height_rows=11,
+            width=aw,
+            height_rows=ah,
         )
         if self._visual_mode == mode and self._last_track_id == track.id:
             self.query_one("#album-art", Static).update(frame)
@@ -1474,7 +1684,8 @@ class SpotDeckApp(App[None]):
                 select.value = mode
         except Exception:
             pass
-        if self._playback and self._playback.track:
+        if self._playback and self._playback.track and self._art_size != (0, 0):
+            aw, ah = self._art_size
             t = self._playback.track
             seed = f"{t.id}:{t.album}"
             if self.art_renderer.has_cached_mode(
@@ -1482,8 +1693,8 @@ class SpotDeckApp(App[None]):
                 track_id=t.id,
                 image_url=t.image_url,
                 fallback_seed=seed,
-                width=26,
-                height_rows=11,
+                width=aw,
+                height_rows=ah,
             ):
                 frame = self.art_renderer.render_mode_frame(
                     mode=self._visual_mode,
@@ -1492,8 +1703,8 @@ class SpotDeckApp(App[None]):
                     fallback_seed=seed,
                     frame_idx=0,
                     is_playing=self._playback.is_playing,
-                    width=26,
-                    height_rows=11,
+                    width=aw,
+                    height_rows=ah,
                 )
                 self.query_one("#album-art", Static).update(frame)
             else:
@@ -1747,7 +1958,7 @@ class SpotDeckApp(App[None]):
             return
         self.query_one("#main-tabs", TabbedContent).active = "tab-cockpit"
         self._karaoke_fullscreen = not self._karaoke_fullscreen
-        self.query_one("#left-col", Vertical).display = not self._karaoke_fullscreen
+        self.query_one("#left-col", VerticalScroll).display = not self._karaoke_fullscreen
         self.query_one("#queue-panel", Vertical).display = not self._karaoke_fullscreen
         self._set_status(
             "Karaoke Fullscreen ON (press 'k' to exit)"

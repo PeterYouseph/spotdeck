@@ -403,3 +403,74 @@ async def test_first_time_playlist_play_targets_idle_device_and_reduces_poll_loa
         await app._poll_spotify()
         await app._poll_spotify()
         assert device_calls["n"] - dev_before <= 1
+
+
+@pytest.mark.asyncio
+async def test_tui_responsive_breakpoints_resize_and_ansi_small_terminals(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify responsive CSS breakpoints, dynamic art scaling, and ANSI themes across terminal sizes."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+
+    cfg = AppConfig(poll_interval_seconds=60.0)
+    db = HistoryDB(cfg.db_path)
+    client = DemoSpotifyClient()
+
+    # 1. Boot at compact 80x24 and verify -narrow + -short + compact art + all 4 tabs + karaoke toggle
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=True,
+        open_web_speaker_browser=False,
+    )
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        assert app.screen.has_class("-narrow")
+        assert app.screen.has_class("-short")
+        assert not app.screen.has_class("-ultra-narrow")
+        assert app._art_size == (14, 5)
+
+        for key in ("2", "3", "4", "1"):
+            await pilot.press(key)
+            await pilot.pause()
+
+        # Karaoke toggle must work with VerticalScroll #left-col
+        await pilot.press("k")
+        await pilot.pause()
+        assert app._karaoke_fullscreen is True
+        await pilot.press("k")
+        await pilot.pause()
+        assert app._karaoke_fullscreen is False
+
+        # Dynamic resize to ultra-narrow + ultra-short hides album art cleanly
+        await pilot.resize_terminal(60, 20)
+        await pilot.pause()
+        assert app.screen.has_class("-narrow")
+        assert app.screen.has_class("-ultra-narrow")
+        assert app.screen.has_class("-short")
+        assert app._art_size == (0, 0)
+        assert app.query_one("#album-art", Static).display is False
+
+        # Verify ANSI themes render cleanly even at 60x20 and 80x24 without ValueError
+        for theme_name in ("ansi-dark", "ansi-light"):
+            app._apply_theme(theme_name, persist=False)
+            await pilot.pause()
+            assert app.theme == theme_name
+
+        # Resize up to medium (100x30) and desktop (124x42) and verify scaling restores
+        await pilot.resize_terminal(100, 30)
+        await pilot.pause()
+        assert app.screen.has_class("-narrow")
+        assert not app.screen.has_class("-ultra-narrow")
+        assert app.screen.has_class("-short")
+        assert app._art_size == (20, 8)
+        assert app.query_one("#album-art", Static).display is True
+
+        await pilot.resize_terminal(124, 42)
+        await pilot.pause()
+        assert not app.screen.has_class("-narrow")
+        assert not app.screen.has_class("-ultra-narrow")
+        assert not app.screen.has_class("-short")
+        assert app._art_size == (26, 10)
