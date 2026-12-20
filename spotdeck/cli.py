@@ -16,6 +16,7 @@ from spotdeck import __version__
 from spotdeck.archiver import archive_playlist, format_cron_line
 from spotdeck.auth import AuthError, SpotifyAuthManager
 from spotdeck.config import AppConfig, load_config, save_config
+from spotdeck.daemon_service import install_daemon_service, uninstall_daemon_service
 from spotdeck.db import HistoryDB
 from spotdeck.flow import (
     FlowStateEngine,
@@ -23,10 +24,12 @@ from spotdeck.flow import (
     trigger_cli_hook,
 )
 from spotdeck.librespot import LibrespotManager
+from spotdeck.playlists import deduplicate_playlist, merge_playlists, sort_playlist
 from spotdeck.spotify import DemoSpotifyClient, SpotifyClient, SpotifyClientProtocol
 from spotdeck.tracker import ListeningTracker
+from spotdeck.vibe import generate_vibe_tracks
 from spotdeck.webplayer import WebPlayerServer
-
+from spotdeck.wrapped_export import export_wrapped_html
 
 console = Console()
 
@@ -115,6 +118,15 @@ def cmd_ui(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 
 def cmd_daemon(args: argparse.Namespace, cfg: AppConfig) -> int:
+    if args.install_service:
+        interval = float(args.interval or cfg.daemon_poll_seconds)
+        res = install_daemon_service(interval_seconds=interval)
+        console.print(f"[bold #1DB954]{res.message}[/]" if res.enabled else f"[yellow]{res.message}[/]")
+        return 0
+    if args.uninstall_service:
+        console.print(uninstall_daemon_service())
+        return 0
+
     db = HistoryDB(cfg.db_path)
     try:
         client = _build_client(cfg, demo=args.demo)
@@ -221,6 +233,84 @@ def cmd_stats(args: argparse.Namespace, cfg: AppConfig) -> int:
             a_table.add_row(str(i), artist, str(plays), f"{mins:.1f}")
         console.print(a_table)
 
+    if args.export:
+        out_path = export_wrapped_html(stats, Path(args.export).expanduser().resolve())
+        console.print(f"[bold #1DB954]Exported shareable Wrapped HTML:[/] {out_path}")
+
+    return 0
+
+
+def cmd_vibe(args: argparse.Namespace, cfg: AppConfig) -> int:
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+    seed = None
+    try:
+        st = client.get_playback()
+        seed = st.track if st else None
+    except Exception:
+        pass
+
+    res = generate_vibe_tracks(
+        client,
+        args.prompt,
+        count=args.count,
+        queue_tracks=args.queue,
+        playlist_name=args.playlist or "",
+        use_external=not args.demo,
+        lastfm_api_key=cfg.vibe.lastfm_api_key,
+        ollama_url=cfg.vibe.ollama_url,
+        ollama_model=cfg.vibe.ollama_model,
+        seed_track=seed,
+    )
+    table = Table(title=f"Vibe DJ · '{res.prompt}' ({res.engine})")
+    table.add_column("#", style="dim", width=3)
+    table.add_column("Track", style="bold")
+    table.add_column("Artist", style="#1DB954")
+    for idx, t in enumerate(res.tracks, start=1):
+        table.add_row(str(idx), t.name, t.artist_display)
+    console.print(table)
+    if res.queued_count:
+        console.print(f"[bold #1DB954]Queued {res.queued_count} tracks to Spotify![/]")
+    if res.playlist_name:
+        console.print(f"[bold #1DB954]Saved playlist:[/] {res.playlist_name}")
+    return 0
+
+
+def cmd_playlist(args: argparse.Namespace, cfg: AppConfig) -> int:
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+    try:
+        if args.action == "dedupe":
+            res = deduplicate_playlist(client, args.source)
+            console.print(
+                f"[bold #1DB954]Deduplicated '{res.playlist_name}':[/] "
+                f"removed {res.removed_count} duplicate(s), {res.unique_count} tracks kept."
+            )
+        elif args.action == "sort":
+            sres = sort_playlist(client, args.source, by=args.by, reverse=args.desc)
+            console.print(
+                f"[bold #1DB954]Sorted '{sres.playlist_name}'[/] by {sres.sort_by} ({sres.track_count} tracks)."
+            )
+        elif args.action == "merge":
+            if not args.other or not args.target:
+                console.print("[red]`merge` requires --other <playlist> and --target <name>.[/]")
+                return 1
+            mres = merge_playlists(client, args.source, args.other, args.target)
+            console.print(
+                f"[bold #1DB954]Merged '{mres.source_a}' + '{mres.source_b}' -> '{mres.target_name}'[/] "
+                f"({mres.total_unique_tracks} unique tracks)."
+            )
+    except Exception as exc:
+        console.print(f"[bold red]Playlist tool error:[/] {exc}")
+        return 1
     return 0
 
 
@@ -404,13 +494,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon = sub.add_parser("daemon", help="Run headless SQLite listening tracker daemon")
     p_daemon.add_argument("--interval", type=float, default=None, help="Poll interval in seconds")
     p_daemon.add_argument("--max-polls", type=int, default=0, help="Stop after N polls (0 = run forever)")
+    p_daemon.add_argument("--install-service", action="store_true", help="Install systemd --user auto-start service")
+    p_daemon.add_argument("--uninstall-service", action="store_true", help="Remove systemd --user service")
     p_daemon.add_argument("--demo", action="store_true", help="Poll demo playback")
 
     p_stats = sub.add_parser("stats", help="Show 'Own Your Wrapped' local SQLite analytics")
     p_stats.add_argument("--days", type=int, default=30, help="Lookback window in days")
     p_stats.add_argument("--all", action="store_true", help="Show all-time stats")
     p_stats.add_argument("--top", type=int, default=8, help="Number of top tracks/artists")
+    p_stats.add_argument("--export", default="", help="Export shareable HTML Wrapped report to path")
     p_stats.add_argument("--demo", action="store_true", help="Seed sample plays if DB is empty")
+
+    p_vibe = sub.add_parser("vibe", help="DIY Mood/Vibe Queue DJ (ListenBrainz/Last.fm/Ollama)")
+    p_vibe.add_argument("prompt", help="Mood or vibe description (e.g. 'lofi coding')")
+    p_vibe.add_argument("--count", type=int, default=6, help="Number of tracks (1-20)")
+    p_vibe.add_argument("--queue", action="store_true", help="Add discovered tracks to Spotify queue")
+    p_vibe.add_argument("--playlist", default="", help="Save discovered tracks to a new playlist")
+    p_vibe.add_argument("--demo", action="store_true")
+
+    p_pl = sub.add_parser("playlist", help="Playlist power-tools (dedupe, sort, merge)")
+    p_pl.add_argument("action", choices=["dedupe", "sort", "merge"])
+    p_pl.add_argument("source", help="Source playlist name or ID")
+    p_pl.add_argument("--by", default="release_date", choices=["release_date", "artist", "name", "duration"])
+    p_pl.add_argument("--desc", action="store_true", help="Sort descending")
+    p_pl.add_argument("--other", default="", help="Second playlist name/ID for merge")
+    p_pl.add_argument("--target", default="", help="Target playlist name for merge")
+    p_pl.add_argument("--demo", action="store_true")
 
     p_flow = sub.add_parser("flow", help="Trigger Flow State focus/break playlist switch")
     p_flow.add_argument("action", choices=["focus", "break", "stop"])
@@ -456,6 +565,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_daemon(args, cfg)
     if cmd == "stats":
         return cmd_stats(args, cfg)
+    if cmd == "vibe":
+        return cmd_vibe(args, cfg)
+    if cmd == "playlist":
+        return cmd_playlist(args, cfg)
     if cmd == "flow":
         return cmd_flow(args, cfg)
     if cmd == "hook":
