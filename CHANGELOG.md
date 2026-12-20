@@ -5,6 +5,15 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-20
+
+### Fixed
+- **Web Speaker Infinite Tab Loop (`spotdeck --web-speaker`)**: Replaced non-atomic `_updating_*` boolean guards on `Select` widgets with Textual's `with select.prevent(Select.Changed):`, initialized `#audio-mode-select` to match `--web-speaker`, and made `WebPlayerServer.start()` strictly idempotent so it never opens duplicate browser tabs.
+- **Up Next Queue Sync on Web Speaker & Track Changes**:
+  - Eliminated phantom `transfer_playback` calls previously triggered on device list refreshes by skipping unchanged device updates under `prevent(Select.Changed)`.
+  - Streamed live `state.track_window.next_tracks` directly from Spotify's Web Playback SDK to SpotDeck via `/api/status` so the Up Next queue updates immediately when tracks change on the Web Speaker.
+  - Added delayed post-action queue re-polls (`0.7s`) after skips/plays, filtered stale current-track entries, and rendered queue rows with `rich.text.Text` so titles containing `[Live]` / `[Remix]` display literally.
+
 ## [0.2.1] - 2026-12-20
 
 ### Fixed
