@@ -25,6 +25,7 @@ def start_radio(
     playlist: Playlist | None = None,
     query: str = "",
     count: int = 8,
+    device_id: str | None = None,
     use_external: bool = True,
     vibe_cfg: VibeConfig | None = None,
 ) -> RadioResult:
@@ -67,7 +68,7 @@ def start_radio(
     # 1. Try Spotify's native station URI first
     if station_uri:
         try:
-            client.play(context_uri=station_uri)
+            client.play(context_uri=station_uri, device_id=device_id)
             return RadioResult(
                 mode="spotify-station",
                 seed_label=seed_label,
@@ -95,12 +96,12 @@ def start_radio(
         cur = client.get_playback()
         if not cur or not cur.track or cur.track.id != seed_track.id:
             try:
-                client.play(uris=[seed_track.uri])
+                client.play(uris=[seed_track.uri], device_id=device_id)
             except Exception:
                 pass
     elif vibe_res.tracks:
         try:
-            client.play(uris=[vibe_res.tracks[0].uri])
+            client.play(uris=[vibe_res.tracks[0].uri], device_id=device_id)
         except Exception:
             pass
 

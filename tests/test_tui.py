@@ -338,3 +338,68 @@ async def test_tui_radio_like_album_playlist_copy_and_visual_modes(
         await pilot.click("#btn-add-to-playlist")
         await pilot.pause()
         assert len(client.get_playlist_tracks("pl_focus")) == before_pl_count + 1
+
+
+@pytest.mark.asyncio
+async def test_first_time_playlist_play_targets_idle_device_and_reduces_poll_load(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify first-time Play passes an available device_id (no 404) and skips redundant device/queue polls."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+
+    cfg = AppConfig(poll_interval_seconds=60.0)
+    db = HistoryDB(cfg.db_path)
+    client = DemoSpotifyClient()
+
+    # Simulate fresh startup where NO playback is active yet, only an idle device exists
+    client._devices[0].is_active = False
+    device_calls = {"n": 0}
+    queue_calls = {"n": 0}
+    play_device_ids: list[str | None] = []
+
+    orig_devices = client.get_devices
+    orig_queue = client.get_queue
+    orig_play = client.play
+
+    def spy_devices():
+        device_calls["n"] += 1
+        return orig_devices()
+
+    def spy_queue():
+        queue_calls["n"] += 1
+        return orig_queue()
+
+    def spy_play(context_uri=None, uris=None, device_id=None):
+        play_device_ids.append(device_id)
+        return orig_play(context_uri=context_uri, uris=uris, device_id=device_id)
+
+    monkeypatch.setattr(client, "get_playback", lambda: None)
+    monkeypatch.setattr(client, "get_devices", spy_devices)
+    monkeypatch.setattr(client, "get_queue", spy_queue)
+    monkeypatch.setattr(client, "play", spy_play)
+
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=True,
+        open_web_speaker_browser=False,
+    )
+    async with app.run_test(size=(124, 42)) as pilot:
+        await pilot.pause()
+
+        # First-time Play Selected Playlist must pass an explicit device_id (not None!)
+        await pilot.press("2")
+        await pilot.pause()
+        await pilot.click("#btn-play-playlist")
+        await pilot.pause()
+        assert play_device_ids and play_device_ids[-1] == "win_desktop"
+
+        # Restore normal playback and verify 3 steady-state polls don't spam get_devices
+        monkeypatch.setattr(client, "get_playback", DemoSpotifyClient.get_playback.__get__(client))
+        dev_before = device_calls["n"]
+        await app._poll_spotify()
+        await app._poll_spotify()
+        await app._poll_spotify()
+        assert device_calls["n"] - dev_before <= 1

@@ -412,6 +412,13 @@ class SpotDeckApp(App[None]):
         self._last_track_id: str = ""
         self._last_device_signature: tuple[tuple[tuple[str, str], ...], str] | None = None
         self._last_wp_heartbeat: float = 0.0
+        self._poll_in_flight: bool = False
+        self._poll_pending: bool = False
+        self._poll_count: int = 0
+        self._extras_task: asyncio.Task[None] | None = None
+        self._visual_warm_task: asyncio.Task[None] | None = None
+        self._last_rendered_time_str: str = ""
+        self._last_rendered_lyric_key: tuple[str, int, str] | None = None
         self._stats_days: int | None = 30
         self._status_message: str = "DEMO MODE (no credentials needed)" if demo_mode else "LIVE Spotify"
 
@@ -609,21 +616,30 @@ class SpotDeckApp(App[None]):
             ok, msg = self.librespot.start()
             self._set_status(msg if ok else f"Speaker: {msg}")
 
-        await self._poll_spotify()
-        await self._load_playlists()
         self._refresh_stats_view()
         self._refresh_flow_view()
         self._refresh_speaker_view()
+
+        # Run initial Spotify poll and playlists fetch concurrently so startup is instant
+        await asyncio.gather(
+            self._poll_spotify(force_devices=True, force_queue=True),
+            self._load_playlists(),
+        )
 
         self.set_interval(self.config.poll_interval_seconds, self._poll_spotify)
         self.set_interval(0.5, self._tick_ui_clock)
 
     async def on_unmount(self) -> None:
         self.tracker.flush()
+        for task in (self._extras_task, self._visual_warm_task):
+            if task and not task.done():
+                task.cancel()
         if self.web_player.is_running:
             self.web_player.stop()
         if self.librespot.is_running:
             self.librespot.stop()
+        self.lyrics_provider.close()
+        self.art_renderer.close()
         if hasattr(self.client, "close"):
             try:
                 self.client.close()
@@ -657,52 +673,152 @@ class SpotDeckApp(App[None]):
         self._status_message = f"{mode_tag}{flow_tag} · {msg}"
         self.query_one("#status-strip", Static).update(self._status_message)
 
-    async def _poll_spotify(self) -> None:
-        try:
-            state = await asyncio.to_thread(self.client.get_playback)
-            devices = await asyncio.to_thread(self.client.get_devices)
-        except Exception as exc:
-            self._set_status(f"API error: {exc}")
+    async def _poll_spotify(
+        self, *, force_devices: bool = False, force_queue: bool = False
+    ) -> None:
+        if self._poll_in_flight:
+            self._poll_pending = True
             return
-
+        self._poll_in_flight = True
         try:
-            api_queue = await asyncio.to_thread(self.client.get_queue)
-        except Exception:
-            api_queue = []
+            self._poll_count += 1
+            try:
+                state = await asyncio.to_thread(self.client.get_playback)
+            except Exception as exc:
+                self._set_status(f"API error: {exc}")
+                return
 
-        self._playback = state
-        self._devices = devices
-        self._queue = self._resolve_effective_queue(api_queue, state)
+            track_changed = bool(
+                state and state.track and state.track.id != self._last_track_id
+            )
+            need_devices = (
+                force_devices
+                or not self._devices
+                or self._poll_count % 5 == 1
+                or (state is not None and state.device is None)
+            )
+            wp_has_live_queue = bool(
+                self.web_player.is_running and self.web_player.status().next_tracks
+            )
+            need_queue = (
+                force_queue
+                or track_changed
+                or (not wp_has_live_queue and (not self._queue or self._poll_count % 4 == 1))
+            )
 
-        committed = self.tracker.process_state(state)
-        if committed is not None:
-            self._refresh_stats_view()
+            devices = self._devices
+            if need_devices:
+                try:
+                    devices = await asyncio.to_thread(self.client.get_devices)
+                except Exception:
+                    pass
 
-        self._render_playback()
-        self._render_devices()
-        self._render_queue()
+            api_queue = self._queue
+            if need_queue:
+                try:
+                    api_queue = await asyncio.to_thread(self.client.get_queue)
+                except Exception:
+                    pass
+
+            self._playback = state
+            self._devices = devices
+            self._queue = self._resolve_effective_queue(api_queue, state)
+
+            committed = self.tracker.process_state(state)
+            if committed is not None:
+                self._refresh_stats_view()
+
+            self._render_playback()
+            self._render_devices()
+            self._render_queue()
+            if self.web_player.is_running:
+                wp_st = self.web_player.status()
+                self._last_wp_heartbeat = wp_st.last_heartbeat
+                self._refresh_speaker_view()
+                if wp_st.ready and wp_st.device_id and not self._web_speaker_was_ready:
+                    self._web_speaker_was_ready = True
+                    try:
+                        await asyncio.to_thread(
+                            self.client.transfer_playback, wp_st.device_id, True
+                        )
+                        self._set_status("Auto-connected to SpotDeck Web Speaker!")
+                    except Exception:
+                        self._set_status("SpotDeck Web Speaker ready in device list")
+                elif not wp_st.ready:
+                    self._web_speaker_was_ready = False
+
+            if track_changed and state and state.track:
+                self._last_track_id = state.track.id
+                if self._extras_task and not self._extras_task.done():
+                    self._extras_task.cancel()
+                self._extras_task = asyncio.create_task(
+                    self._load_track_extras(state.track)
+                )
+
+            dev_name = state.device.name if (state and state.device) else "No active device"
+            self._set_status(f"Device: {dev_name}")
+        finally:
+            self._poll_in_flight = False
+            if self._poll_pending:
+                self._poll_pending = False
+                self.set_timer(
+                    0.15,
+                    lambda: asyncio.create_task(self._poll_spotify(force_queue=True)),
+                )
+
+    async def _resolve_target_device_id(self) -> str | None:
+        """Pick an active or available Spotify device so first-time Play never fails with 404."""
+        if self._playback and self._playback.device and self._playback.device.id:
+            return self._playback.device.id
+
         if self.web_player.is_running:
             wp_st = self.web_player.status()
-            self._last_wp_heartbeat = wp_st.last_heartbeat
-            self._refresh_speaker_view()
-            if wp_st.ready and wp_st.device_id and not self._web_speaker_was_ready:
-                self._web_speaker_was_ready = True
-                try:
-                    await asyncio.to_thread(
-                        self.client.transfer_playback, wp_st.device_id, True
-                    )
-                    self._set_status("Auto-connected to SpotDeck Web Speaker!")
-                except Exception:
-                    self._set_status("SpotDeck Web Speaker ready in device list")
-            elif not wp_st.ready:
-                self._web_speaker_was_ready = False
+            if wp_st.ready and wp_st.device_id:
+                return wp_st.device_id
 
-        if state and state.track and state.track.id != self._last_track_id:
-            self._last_track_id = state.track.id
-            await self._load_track_extras(state.track)
+        try:
+            sel_val = str(self.query_one("#device-select", Select).value)
+            if sel_val and sel_val != "__none__":
+                return sel_val
+        except Exception:
+            pass
 
-        dev_name = state.device.name if (state and state.device) else "No active device"
-        self._set_status(f"Device: {dev_name}")
+        if not self._devices:
+            try:
+                self._devices = await asyncio.to_thread(self.client.get_devices)
+                self._render_devices()
+            except Exception:
+                return None
+
+        active = next((d.id for d in self._devices if d.is_active and d.id), None)
+        if active:
+            return active
+        return self._devices[0].id if self._devices else None
+
+    async def _play_with_device_fallback(
+        self,
+        *,
+        context_uri: str | None = None,
+        uris: list[str] | None = None,
+    ) -> None:
+        """Start playback, automatically targeting an available device if none is active yet."""
+        target_id = await self._resolve_target_device_id()
+        try:
+            await asyncio.to_thread(self.client.play, context_uri, uris, target_id)
+        except SpotifyAPIError as exc:
+            if exc.status_code == 404:
+                # Refresh devices once and retry with the first discovered device
+                self._devices = await asyncio.to_thread(self.client.get_devices)
+                self._render_devices()
+                retry_id = self._devices[0].id if self._devices else None
+                if retry_id and retry_id != target_id:
+                    await asyncio.to_thread(self.client.play, context_uri, uris, retry_id)
+                    return
+                raise SpotifyAPIError(
+                    404,
+                    "No active Spotify device found. Open Spotify or click 'Activate Audio' in the Web Speaker tab.",
+                ) from exc
+            raise
 
     def _resolve_effective_queue(
         self, api_queue: list[Track], state: PlaybackState | None
@@ -743,34 +859,52 @@ class SpotDeckApp(App[None]):
         return cleaned_api
 
     def _schedule_delayed_refresh(self, delay_seconds: float = 0.6) -> None:
-        self.set_timer(delay_seconds, self._poll_spotify)
+        self.set_timer(
+            delay_seconds,
+            lambda: asyncio.create_task(self._poll_spotify(force_queue=True)),
+        )
 
     async def _load_track_extras(self, track: Track) -> None:
+        """Load album art, liked status, and LRCLIB lyrics concurrently without blocking UI."""
         self._visual_frame_idx = 0
-        art_text = await asyncio.to_thread(
-            self.art_renderer.render_mode_frame,
-            mode=self._visual_mode,
-            track_id=track.id,
-            image_url=track.image_url,
-            fallback_seed=f"{track.id}:{track.album}",
-            frame_idx=0,
-            is_playing=bool(self._playback and self._playback.is_playing),
-            width=26,
-            height_rows=11,
-        )
-        self.query_one("#album-art", Static).update(art_text)
-
-        try:
-            saved = await asyncio.to_thread(self.client.check_saved_tracks, [track.id])
-            self._current_track_liked = bool(saved and saved[0])
-        except Exception:
-            self._current_track_liked = False
-        self._render_like_button()
-
+        self._last_rendered_lyric_key = None
         self.query_one("#lyrics-content", Static).update("Fetching synced lyrics...")
-        lyrics = await asyncio.to_thread(self.lyrics_provider.get_lyrics, track)
+
+        async def _fetch_art() -> Text:
+            return await asyncio.to_thread(
+                self.art_renderer.render_mode_frame,
+                mode=self._visual_mode,
+                track_id=track.id,
+                image_url=track.image_url,
+                fallback_seed=f"{track.id}:{track.album}",
+                frame_idx=0,
+                is_playing=bool(self._playback and self._playback.is_playing),
+                width=26,
+                height_rows=11,
+            )
+
+        async def _fetch_liked() -> bool:
+            try:
+                saved = await asyncio.to_thread(self.client.check_saved_tracks, [track.id])
+                return bool(saved and saved[0])
+            except Exception:
+                return False
+
+        async def _fetch_lyrics() -> LyricsResult:
+            return await asyncio.to_thread(self.lyrics_provider.get_lyrics, track)
+
+        art_text, liked, lyrics = await asyncio.gather(
+            _fetch_art(), _fetch_liked(), _fetch_lyrics()
+        )
+        # Guard against stale responses if the user already skipped to another track
+        if self._last_track_id != track.id:
+            return
+
+        self.query_one("#album-art", Static).update(art_text)
+        self._current_track_liked = liked
+        self._render_like_button()
         self._current_lyrics = lyrics
-        self._render_lyrics()
+        self._render_lyrics(force=True)
 
     def _render_like_button(self) -> None:
         btn = self.query_one("#btn-like", Button)
@@ -782,34 +916,47 @@ class SpotDeckApp(App[None]):
             btn.variant = "default"
 
     def _tick_ui_clock(self) -> None:
-        if self._playback and self._playback.track:
+        on_cockpit = self.query_one("#main-tabs", TabbedContent).active == "tab-cockpit"
+        if on_cockpit and self._playback and self._playback.track:
+            t = self._playback.track
             pos = self._playback.estimated_progress_ms
-            dur = max(1, self._playback.track.duration_ms)
+            dur = max(1, t.duration_ms)
             bar = self.query_one("#progress-bar", ProgressBar)
             bar.update(total=dur, progress=min(pos, dur))
-            self.query_one("#time-label", Static).update(
-                f"{_fmt_ms(pos)} / {_fmt_ms(dur)}"
-            )
+            time_str = f"{_fmt_ms(pos)} / {_fmt_ms(dur)}"
+            if time_str != self._last_rendered_time_str:
+                self._last_rendered_time_str = time_str
+                self.query_one("#time-label", Static).update(time_str)
             self.query_one("#visualizer-strip", Static).update(
-                _render_visualizer(
-                    self._playback.track.id, pos, self._playback.is_playing
-                )
+                _render_visualizer(t.id, pos, self._playback.is_playing)
             )
             if self._visual_mode != "art":
                 if self._playback.is_playing:
                     self._visual_frame_idx = (self._visual_frame_idx + 1) % 10_000
-                t = self._playback.track
-                frame_text = self.art_renderer.render_mode_frame(
+                seed = f"{t.id}:{t.album}"
+                if self.art_renderer.has_cached_mode(
                     mode=self._visual_mode,
                     track_id=t.id,
                     image_url=t.image_url,
-                    fallback_seed=f"{t.id}:{t.album}",
-                    frame_idx=self._visual_frame_idx,
-                    is_playing=self._playback.is_playing,
+                    fallback_seed=seed,
                     width=26,
                     height_rows=11,
-                )
-                self.query_one("#album-art", Static).update(frame_text)
+                ):
+                    frame_text = self.art_renderer.render_mode_frame(
+                        mode=self._visual_mode,
+                        track_id=t.id,
+                        image_url=t.image_url,
+                        fallback_seed=seed,
+                        frame_idx=self._visual_frame_idx,
+                        is_playing=self._playback.is_playing,
+                        width=26,
+                        height_rows=11,
+                    )
+                    self.query_one("#album-art", Static).update(frame_text)
+                elif not self._visual_warm_task or self._visual_warm_task.done():
+                    self._visual_warm_task = asyncio.create_task(
+                        self._warm_visual_mode(t, self._visual_mode)
+                    )
             if self._current_lyrics and self._current_lyrics.has_synced:
                 self._render_lyrics()
 
@@ -828,7 +975,22 @@ class SpotDeckApp(App[None]):
                 self._queue = self._resolve_effective_queue(self._queue, self._playback)
                 self._render_queue()
                 self._refresh_speaker_view()
-                self.set_timer(0.25, self._poll_spotify)
+                self._schedule_delayed_refresh(0.25)
+
+    async def _warm_visual_mode(self, track: Track, mode: str) -> None:
+        frame = await asyncio.to_thread(
+            self.art_renderer.render_mode_frame,
+            mode=mode,
+            track_id=track.id,
+            image_url=track.image_url,
+            fallback_seed=f"{track.id}:{track.album}",
+            frame_idx=0,
+            is_playing=bool(self._playback and self._playback.is_playing),
+            width=26,
+            height_rows=11,
+        )
+        if self._visual_mode == mode and self._last_track_id == track.id:
+            self.query_one("#album-art", Static).update(frame)
 
     def _render_playback(self) -> None:
         state = self._playback
@@ -899,18 +1061,28 @@ class SpotDeckApp(App[None]):
             )
         widget.update(text)
 
-    def _render_lyrics(self) -> None:
+    def _render_lyrics(self, *, force: bool = False) -> None:
         widget = self.query_one("#lyrics-content", Static)
         lyr = self._current_lyrics
         if lyr is None:
-            widget.update("[dim]No track loaded.[/]")
+            key = ("", -2, "none")
+            if force or key != self._last_rendered_lyric_key:
+                self._last_rendered_lyric_key = key
+                widget.update("[dim]No track loaded.[/]")
             return
         if lyr.instrumental:
-            widget.update("[italic #1DB954]♪ Instrumental track ♪[/]")
+            key = (lyr.track_id, -2, "inst")
+            if force or key != self._last_rendered_lyric_key:
+                self._last_rendered_lyric_key = key
+                widget.update("[italic #1DB954]♪ Instrumental track ♪[/]")
             return
         if lyr.has_synced:
             pos = self._playback.estimated_progress_ms if self._playback else 0
             active = lyr.active_index(pos)
+            key = (lyr.track_id, active, "synced")
+            if not force and key == self._last_rendered_lyric_key:
+                return
+            self._last_rendered_lyric_key = key
             text = Text()
             start = max(0, active - 4)
             end = min(len(lyr.synced), start + 14)
@@ -926,9 +1098,15 @@ class SpotDeckApp(App[None]):
             widget.update(text)
             return
         if lyr.plain:
-            widget.update(lyr.plain)
+            key = (lyr.track_id, -2, "plain")
+            if force or key != self._last_rendered_lyric_key:
+                self._last_rendered_lyric_key = key
+                widget.update(lyr.plain)
             return
-        widget.update("[dim]No lyrics found on LRCLIB for this track.[/]")
+        key = (lyr.track_id, -2, "missing")
+        if force or key != self._last_rendered_lyric_key:
+            self._last_rendered_lyric_key = key
+            widget.update("[dim]No lyrics found on LRCLIB for this track.[/]")
 
     async def _load_playlists(self) -> None:
         try:
@@ -1064,8 +1242,8 @@ class SpotDeckApp(App[None]):
             if self._playback and self._playback.is_playing:
                 await asyncio.to_thread(self.client.pause)
             else:
-                await asyncio.to_thread(self.client.play)
-            await self._poll_spotify()
+                await self._play_with_device_fallback()
+            await self._poll_spotify(force_queue=True)
         except Exception as exc:
             self._set_status(f"Playback toggle failed: {exc}")
 
@@ -1172,17 +1350,32 @@ class SpotDeckApp(App[None]):
             pass
         if self._playback and self._playback.track:
             t = self._playback.track
-            frame = self.art_renderer.render_mode_frame(
+            seed = f"{t.id}:{t.album}"
+            if self.art_renderer.has_cached_mode(
                 mode=self._visual_mode,
                 track_id=t.id,
                 image_url=t.image_url,
-                fallback_seed=f"{t.id}:{t.album}",
-                frame_idx=0,
-                is_playing=self._playback.is_playing,
+                fallback_seed=seed,
                 width=26,
                 height_rows=11,
-            )
-            self.query_one("#album-art", Static).update(frame)
+            ):
+                frame = self.art_renderer.render_mode_frame(
+                    mode=self._visual_mode,
+                    track_id=t.id,
+                    image_url=t.image_url,
+                    fallback_seed=seed,
+                    frame_idx=0,
+                    is_playing=self._playback.is_playing,
+                    width=26,
+                    height_rows=11,
+                )
+                self.query_one("#album-art", Static).update(frame)
+            else:
+                if self._visual_warm_task and not self._visual_warm_task.done():
+                    self._visual_warm_task.cancel()
+                self._visual_warm_task = asyncio.create_task(
+                    self._warm_visual_mode(t, self._visual_mode)
+                )
         self._set_status(f"Visual Mode: {VISUAL_MODE_LABELS.get(mode, mode)}")
 
     def action_cycle_visual_mode(self) -> None:
@@ -1209,6 +1402,7 @@ class SpotDeckApp(App[None]):
     ) -> None:
         label = track.name if track else (playlist.name if playlist else "Radio")
         self._set_status(f"Starting Radio for '{label}'...")
+        target_device = await self._resolve_target_device_id()
         try:
             res = await asyncio.to_thread(
                 start_radio,
@@ -1216,6 +1410,7 @@ class SpotDeckApp(App[None]):
                 track=track,
                 playlist=playlist,
                 count=8,
+                device_id=target_device,
                 use_external=not self.demo_mode,
                 vibe_cfg=self.config.vibe,
             )
@@ -1472,7 +1667,7 @@ class SpotDeckApp(App[None]):
     async def action_refresh_all(self) -> None:
         if self._input_is_focused():
             return
-        await self._poll_spotify()
+        await self._poll_spotify(force_devices=True, force_queue=True)
         self._refresh_stats_view()
 
     def action_blur_input(self) -> None:
@@ -1632,9 +1827,9 @@ class SpotDeckApp(App[None]):
                     await asyncio.to_thread(self.client.add_to_queue, track.uri)
                     self._set_status(f"Queued '{track.name}'")
                 else:
-                    await asyncio.to_thread(self.client.play, None, [track.uri], None)
+                    await self._play_with_device_fallback(uris=[track.uri])
                     self._set_status(f"Playing '{track.name}'")
-                await self._poll_spotify()
+                await self._poll_spotify(force_queue=True)
                 self._schedule_delayed_refresh(0.7)
             except Exception as exc:
                 self._set_status(f"Playback action failed: {exc}")
@@ -1647,9 +1842,9 @@ class SpotDeckApp(App[None]):
         if 0 <= idx < len(self._playlists):
             pl = self._playlists[idx]
             try:
-                await asyncio.to_thread(self.client.play, pl.uri, None, None)
+                await self._play_with_device_fallback(context_uri=pl.uri)
                 self._set_status(f"Playing playlist '{pl.name}'")
-                await self._poll_spotify()
+                await self._poll_spotify(force_queue=True)
                 self._schedule_delayed_refresh(0.7)
             except Exception as exc:
                 self._set_status(f"Playlist playback failed: {exc}")
