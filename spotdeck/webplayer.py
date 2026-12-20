@@ -165,6 +165,32 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
         reportStatus(true, "Connected");
       });
 
+      // Local zero-quota command bridge from SpotDeck TUI -> Spotify Web Playback SDK
+      async function pollLocalCommands() {
+        if (!player || demoMode) return;
+        try {
+          const resp = await fetch("/api/commands", {
+            cache: "no-store",
+            headers: { "X-SpotDeck-Nonce": SESSION_NONCE },
+          });
+          if (!resp.ok) return;
+          const data = await resp.json();
+          for (const cmd of data.commands || []) {
+            if (cmd.action === "toggle_play") await player.togglePlay();
+            else if (cmd.action === "pause") await player.pause();
+            else if (cmd.action === "resume") await player.resume();
+            else if (cmd.action === "next") await player.nextTrack();
+            else if (cmd.action === "previous") await player.previousTrack();
+            else if (cmd.action === "seek") await player.seek(Number(cmd.value) || 0);
+            else if (cmd.action === "volume") {
+              const v = Math.max(0, Math.min(1, Number(cmd.value) / 100));
+              await player.setVolume(v);
+            }
+          }
+        } catch (_) {}
+      }
+      setInterval(pollLocalCommands, 350);
+
       player.addListener("not_ready", () => {
         statusEl.textContent = "Speaker went offline. Reconnecting…";
         btnTransfer.disabled = true;
@@ -291,11 +317,26 @@ class WebPlayerServer:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._status = WebPlayerStatus(device_name=device_name)
+        self._commands: list[dict[str, Any]] = []
         self._nonce: str = secrets.token_urlsafe(32)
 
     @property
     def session_nonce(self) -> str:
         return self._nonce
+
+    def enqueue_command(self, action: str, value: Any = None) -> bool:
+        """Queue a playback command directly for the browser Web Playback SDK (0 Web API quota)."""
+        with self._lock:
+            if not self.is_running or not self._status.ready:
+                return False
+            self._commands.append({"action": action, "value": value})
+            return True
+
+    def pop_commands(self) -> list[dict[str, Any]]:
+        with self._lock:
+            out = list(self._commands)
+            self._commands.clear()
+            return out
 
     @property
     def is_running(self) -> bool:
@@ -377,6 +418,19 @@ class WebPlayerServer:
                             code = 500
                     body = json.dumps(payload).encode("utf-8")
                     self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/api/commands":
+                    if not self._check_nonce():
+                        return
+                    cmds = parent.pop_commands()
+                    body = json.dumps({"commands": cmds}).encode("utf-8")
+                    self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(body)))
