@@ -1,0 +1,61 @@
+"""Tests for the embedded Official-DRM Spotify Web Playback SDK server."""
+
+import httpx
+
+from spotdeck.webplayer import WebPlayerServer
+
+
+def test_webplayer_serves_sdk_enforces_nonce_and_accepts_heartbeat() -> None:
+    srv = WebPlayerServer(
+        token_getter=lambda: "fake-access-token-123",
+        device_name="SpotDeck Web Speaker",
+        port=0,
+        demo_mode=False,
+    )
+    ok, _ = srv.start(open_browser=False)
+    assert ok is True
+    assert srv.is_running is True
+
+    try:
+        # Serves Web Playback SDK HTML page with embedded session nonce
+        page = httpx.get(srv.url, timeout=5.0)
+        assert page.status_code == 200
+        assert "https://sdk.scdn.co/spotify-player.js" in page.text
+        assert "SpotDeck Web Speaker" in page.text
+        assert srv.session_nonce in page.text
+
+        # Rejects unauthenticated /api/token and /api/status requests (CSRF/LAN protection)
+        assert httpx.get(f"{srv.url}api/token", timeout=5.0).status_code == 403
+        assert (
+            httpx.post(
+                f"{srv.url}api/status",
+                json={"ready": True, "device_id": "bad"},
+                timeout=5.0,
+            ).status_code
+            == 403
+        )
+
+        # Accepts valid session nonce for /api/token
+        headers = {"X-SpotDeck-Nonce": srv.session_nonce}
+        tok = httpx.get(f"{srv.url}api/token", headers=headers, timeout=5.0)
+        assert tok.status_code == 200
+        data = tok.json()
+        assert data["demo"] is False
+        assert data["access_token"] == "fake-access-token-123"
+
+        # Accepts browser ready heartbeat with valid nonce
+        hb = httpx.post(
+            f"{srv.url}api/status",
+            headers=headers,
+            json={"ready": True, "device_id": "web_dev_999", "message": "Connected"},
+            timeout=5.0,
+        )
+        assert hb.status_code == 200
+        st = srv.status()
+        assert st.ready is True
+        assert st.device_id == "web_dev_999"
+    finally:
+        srv.stop()
+
+    assert srv.is_running is False
+    assert srv.status().ready is False

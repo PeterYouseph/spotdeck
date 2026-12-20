@@ -1,0 +1,412 @@
+"""Local official-DRM Spotify Web Playback SDK speaker server for WSL2."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable
+
+from spotdeck.auth import open_url_in_browser
+
+
+def _is_local_client(ip_str: str) -> bool:
+    """Allow loopback and private WSL2 virtual-switch addresses only."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        return addr.is_loopback or addr.is_private
+    except ValueError:
+        return False
+
+
+WEB_PLAYER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpotDeck Web Speaker</title>
+  <style>
+    :root { --bg: #0e1116; --card: #161b22; --green: #1DB954; --text: #e6edf3; --muted: #8b949e; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif;
+    }
+    .card {
+      width: min(460px, 92vw); background: var(--card); border: 1px solid #2b323b;
+      border-radius: 16px; padding: 28px; box-shadow: 0 18px 40px rgba(0,0,0,0.45);
+    }
+    h1 { margin: 0 0 6px; font-size: 1.35rem; color: var(--green); display: flex; align-items: center; gap: 8px; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin: 0 0 18px; }
+    .status {
+      padding: 12px 14px; border-radius: 10px; background: #0e1116; border: 1px solid #2b323b;
+      font-size: 0.92rem; margin-bottom: 16px; line-height: 1.45;
+    }
+    .now { color: var(--text); font-weight: 600; margin-top: 6px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    button {
+      flex: 1; padding: 12px 16px; border: 0; border-radius: 999px; font-weight: 700;
+      font-size: 0.95rem; cursor: pointer; background: var(--green); color: #08120b;
+    }
+    button.secondary { background: #262c36; color: var(--text); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .hint { margin-top: 16px; font-size: 0.82rem; color: var(--muted); line-height: 1.45; }
+    code { color: #79c0ff; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>● SpotDeck Web Speaker</h1>
+    <p class="sub">Official Spotify DRM audio bridge for your WSL Terminal Cockpit</p>
+    <div class="status">
+      <div id="status-line">Initializing Spotify Web Playback SDK…</div>
+      <div id="now-playing" class="now"></div>
+    </div>
+    <div class="row">
+      <button id="btn-activate">Activate Audio &amp; Connect</button>
+      <button id="btn-transfer" class="secondary" disabled>Switch Playback Here</button>
+    </div>
+    <p class="hint">
+      Keep this tab open (you can minimize it) while controlling playback, synced lyrics,
+      stats, and Flow State from <code>spotdeck</code> in WSL.
+    </p>
+  </div>
+
+  <script src="https://sdk.scdn.co/spotify-player.js"></script>
+  <script>
+    const statusEl = document.getElementById("status-line");
+    const nowEl = document.getElementById("now-playing");
+    const btnActivate = document.getElementById("btn-activate");
+    const btnTransfer = document.getElementById("btn-transfer");
+
+    const SESSION_NONCE = "__SPOTDECK_NONCE__";
+    let player = null;
+    let deviceId = "";
+    let demoMode = false;
+
+    async function fetchTokenInfo() {
+      const resp = await fetch("/api/token", {
+        cache: "no-store",
+        headers: { "X-SpotDeck-Nonce": SESSION_NONCE },
+      });
+      if (!resp.ok) throw new Error("Token fetch failed (" + resp.status + ")");
+      return await resp.json();
+    }
+
+    async function reportStatus(ready, message) {
+      try {
+        await fetch("/api/status", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-SpotDeck-Nonce": SESSION_NONCE,
+          },
+          body: JSON.stringify({ ready, device_id: deviceId, message }),
+        });
+      } catch (_) {}
+    }
+
+    async function transferHere() {
+      if (!deviceId || demoMode) return;
+      try {
+        const { access_token } = await fetchTokenInfo();
+        const resp = await fetch("https://api.spotify.com/v1/me/player", {
+          method: "PUT",
+          headers: {
+            "Authorization": "Bearer " + access_token,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ device_ids: [deviceId], play: true }),
+        });
+        if (resp.ok || resp.status === 204) {
+          statusEl.textContent = "Playing on SpotDeck Web Speaker! You can minimize this tab.";
+          reportStatus(true, "Active & playing");
+        } else {
+          statusEl.textContent = "Speaker ready — start a track from SpotDeck TUI or Spotify.";
+        }
+      } catch (err) {
+        statusEl.textContent = "Transfer error: " + err.message;
+      }
+    }
+
+    async function initPlayer() {
+      const info = await fetchTokenInfo();
+      demoMode = Boolean(info.demo);
+      if (demoMode) {
+        statusEl.textContent = "Demo Mode preview — run `spotdeck auth` to stream real Spotify audio here.";
+        btnActivate.disabled = true;
+        reportStatus(false, "Demo mode preview");
+        return;
+      }
+
+      player = new Spotify.Player({
+        name: info.device_name || "SpotDeck Web Speaker",
+        getOAuthToken: async (cb) => {
+          try {
+            const fresh = await fetchTokenInfo();
+            cb(fresh.access_token);
+          } catch (e) {
+            statusEl.textContent = "Token error: " + e.message;
+          }
+        },
+        volume: 0.8,
+      });
+
+      player.addListener("ready", ({ device_id }) => {
+        deviceId = device_id;
+        statusEl.textContent = "Connected as SpotDeck Web Speaker! Click 'Activate Audio' or play from WSL.";
+        btnTransfer.disabled = false;
+        reportStatus(true, "Connected");
+      });
+
+      player.addListener("not_ready", () => {
+        statusEl.textContent = "Speaker went offline. Reconnecting…";
+        btnTransfer.disabled = true;
+        reportStatus(false, "Offline");
+      });
+
+      player.addListener("player_state_changed", (state) => {
+        if (!state || !state.track_window || !state.track_window.current_track) {
+          nowEl.textContent = "";
+          return;
+        }
+        const t = state.track_window.current_track;
+        const artists = (t.artists || []).map(a => a.name).join(", ");
+        const icon = state.paused ? "⏸" : "▶";
+        nowEl.textContent = `${icon} ${t.name} — ${artists}`;
+      });
+
+      player.addListener("authentication_error", ({ message }) => {
+        statusEl.textContent = "Auth error (" + message + "). Re-run `spotdeck auth` to grant 'streaming' scope.";
+        reportStatus(false, "Auth error: " + message);
+      });
+
+      player.addListener("account_error", ({ message }) => {
+        statusEl.textContent = "Account error: " + message + " (Spotify Premium required).";
+        reportStatus(false, "Account error");
+      });
+
+      player.addListener("initialization_error", ({ message }) => {
+        statusEl.textContent = "DRM/Browser init error: " + message;
+        reportStatus(false, "Init error");
+      });
+
+      await player.connect();
+    }
+
+    btnActivate.addEventListener("click", async () => {
+      if (player) {
+        if (typeof player.activateElement === "function") {
+          await player.activateElement();
+        }
+        await transferHere();
+      }
+    });
+
+    btnTransfer.addEventListener("click", transferHere);
+
+    window.onSpotifyWebPlaybackSDKReady = () => {
+      initPlayer().catch((err) => {
+        statusEl.textContent = "Setup error: " + err.message;
+      });
+    };
+  </script>
+</body>
+</html>
+"""
+
+
+@dataclass
+class WebPlayerStatus:
+    running: bool = False
+    url: str = ""
+    ready: bool = False
+    device_id: str = ""
+    device_name: str = "SpotDeck Web Speaker"
+    message: str = "Stopped"
+    last_heartbeat: float = 0.0
+
+
+class WebPlayerServer:
+    """Embedded local HTTP server hosting Spotify's official Web Playback SDK."""
+
+    def __init__(
+        self,
+        token_getter: Callable[[], str] | None = None,
+        *,
+        device_name: str = "SpotDeck Web Speaker",
+        port: int = 8890,
+        demo_mode: bool = False,
+    ) -> None:
+        self._token_getter = token_getter
+        self.device_name = device_name
+        self.port = port
+        self.demo_mode = demo_mode
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._status = WebPlayerStatus(device_name=device_name)
+        self._nonce: str = secrets.token_urlsafe(32)
+
+    @property
+    def session_nonce(self) -> str:
+        return self._nonce
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None
+
+    @property
+    def url(self) -> str:
+        port = self._server.server_address[1] if self._server else self.port
+        return f"http://127.0.0.1:{port}/"
+
+    def status(self) -> WebPlayerStatus:
+        with self._lock:
+            return WebPlayerStatus(
+                running=self.is_running,
+                url=self.url if self.is_running else "",
+                ready=self._status.ready,
+                device_id=self._status.device_id,
+                device_name=self.device_name,
+                message=self._status.message,
+                last_heartbeat=self._status.last_heartbeat,
+            )
+
+    def start(self, open_browser: bool = True) -> tuple[bool, str]:
+        if self.is_running:
+            if open_browser:
+                open_url_in_browser(self.url)
+            return True, f"Web Speaker running at {self.url}"
+
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _check_local(self) -> bool:
+                if not _is_local_client(self.client_address[0]):
+                    self.send_response(403)
+                    self.end_headers()
+                    return False
+                return True
+
+            def _check_nonce(self) -> bool:
+                provided = self.headers.get("X-SpotDeck-Nonce") or ""
+                if not secrets.compare_digest(provided, parent._nonce):
+                    self.send_response(403)
+                    self.end_headers()
+                    return False
+                return True
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self._check_local():
+                    return
+                if self.path in ("/", "/index.html", "/player"):
+                    html = WEB_PLAYER_HTML.replace("__SPOTDECK_NONCE__", parent._nonce)
+                    body = html.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/api/token":
+                    if not self._check_nonce():
+                        return
+                    if parent.demo_mode or parent._token_getter is None:
+                        payload = {"demo": True, "device_name": parent.device_name}
+                        code = 200
+                    else:
+                        try:
+                            tok = parent._token_getter()
+                            payload = {
+                                "demo": False,
+                                "access_token": tok,
+                                "device_name": parent.device_name,
+                            }
+                            code = 200
+                        except Exception as exc:
+                            payload = {"error": str(exc)}
+                            code = 500
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                if not self._check_local():
+                    return
+                if self.path != "/api/status":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if not self._check_nonce():
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(min(length, 4096))
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                with parent._lock:
+                    parent._status.ready = bool(data.get("ready", False))
+                    parent._status.device_id = str(data.get("device_id") or "")
+                    parent._status.message = str(data.get("message") or "Connected")
+                    parent._status.last_heartbeat = time.time()
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        bind_host = "0.0.0.0" if os.environ.get("WSL_DISTRO_NAME") else "127.0.0.1"
+        try:
+            server = ThreadingHTTPServer((bind_host, self.port), Handler)
+        except OSError:
+            # Fallback to any free local port if 8890 is busy
+            server = ThreadingHTTPServer((bind_host, 0), Handler)
+
+        self._server = server
+        with self._lock:
+            self._status.running = True
+            self._status.message = f"Listening at {self.url} — open in browser & click Activate"
+
+        self._thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self._thread.start()
+
+        if open_browser:
+            open_url_in_browser(self.url)
+        return True, f"Web Speaker started at {self.url}"
+
+    def stop(self) -> str:
+        if not self._server:
+            return "Web Speaker is not running."
+        srv = self._server
+        self._server = None
+        srv.shutdown()
+        srv.server_close()
+        with self._lock:
+            self._status.running = False
+            self._status.ready = False
+            self._status.device_id = ""
+            self._status.message = "Stopped"
+        return "Stopped SpotDeck Web Speaker."
