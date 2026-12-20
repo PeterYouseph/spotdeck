@@ -62,7 +62,7 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>● SpotDeck Web Speaker</h1>
-    <p class="sub">Official Spotify DRM audio bridge for your WSL Terminal Cockpit</p>
+    <p class="sub">Official Spotify DRM audio bridge for your Terminal Cockpit</p>
     <div class="status">
       <div id="status-line">Initializing Spotify Web Playback SDK…</div>
       <div id="now-playing" class="now"></div>
@@ -73,7 +73,7 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
     </div>
     <p class="hint">
       Keep this tab open (you can minimize it) while controlling playback, synced lyrics,
-      stats, and Flow State from <code>spotdeck</code> in WSL.
+      stats, and Flow State from <code>spotdeck</code> in your terminal.
     </p>
   </div>
 
@@ -159,7 +159,7 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
 
       player.addListener("ready", ({ device_id }) => {
         deviceId = device_id;
-        statusEl.textContent = "Connected as SpotDeck Web Speaker! Click 'Activate Audio' or play from WSL.";
+        statusEl.textContent = "Connected as SpotDeck Web Speaker! Click 'Activate Audio' or play from your terminal.";
         btnTransfer.disabled = false;
         reportStatus(true, "Connected");
       });

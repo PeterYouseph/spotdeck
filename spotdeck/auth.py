@@ -280,7 +280,7 @@ class SpotifyAuthManager:
                         "<html><body style='font-family:sans-serif;background:#111;color:#1DB954;"
                         "display:flex;align-items:center;justify-content:center;height:100vh;'>"
                         "<div><h1>SpotDeck Connected!</h1>"
-                        "<p style='color:#ddd'>You can close this browser tab and return to WSL.</p>"
+                        "<p style='color:#ddd'>You can close this browser tab and return to your terminal.</p>"
                         "</div></body></html>"
                     )
                 else:

@@ -86,10 +86,10 @@ def _render_hourly_heatmap(counts: list[int]) -> str:
 
 
 class SpotDeckApp(App[None]):
-    """WSL Terminal Spotify Cockpit built with Textual."""
+    """Cross-platform Terminal Spotify Cockpit built with Textual."""
 
     TITLE = "SpotDeck"
-    SUB_TITLE = "WSL Spotify Cockpit"
+    SUB_TITLE = "Terminal Spotify Cockpit"
 
     CSS = """
     Screen {

@@ -455,7 +455,7 @@ def cmd_webplayer(args: argparse.Namespace, cfg: AppConfig) -> int:
             f"[bold #1DB954]SpotDeck Web Speaker (Official Spotify DRM)[/]\n\n"
             f"URL: [bold cyan]{srv.url}[/]\n"
             "1. Click [bold]Activate Audio & Connect[/] in the browser tab.\n"
-            "2. Control playback, synced lyrics & stats from [bold]spotdeck[/] in WSL.\n"
+            "2. Control playback, synced lyrics & stats from [bold]spotdeck[/] in your terminal.\n"
             "Press Ctrl+C to stop.",
             border_style="#1DB954",
         )
@@ -471,7 +471,7 @@ def cmd_webplayer(args: argparse.Namespace, cfg: AppConfig) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spotdeck",
-        description="SpotDeck — Zero-infra WSL Terminal Spotify Cockpit, Tracker & Flow State Auto-DJ.",
+        description="SpotDeck — Zero-infra Terminal Spotify Cockpit, Tracker & Flow State Auto-DJ.",
     )
     parser.add_argument("--version", action="version", version=f"spotdeck {__version__}")
     parser.add_argument("--demo", action="store_true", help="Run with offline interactive demo data")
