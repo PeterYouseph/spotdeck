@@ -73,6 +73,7 @@ class AppConfig:
     client_id: str = ""
     redirect_uri: str = DEFAULT_REDIRECT_URI
     theme: str = "spotdeck"
+    visual_mode: str = "art"
     poll_interval_seconds: float = 3.0
     daemon_poll_seconds: float = 10.0
     skip_threshold_seconds: float = 30.0
@@ -99,6 +100,10 @@ class AppConfig:
         return get_data_dir() / "quotes.md"
 
     @property
+    def canvases_dir(self) -> Path:
+        return get_data_dir() / "canvases"
+
+    @property
     def cache_dir(self) -> Path:
         return get_cache_dir()
 
@@ -121,6 +126,7 @@ def render_config_toml(cfg: AppConfig) -> str:
         f'client_id = {_fmt_value(cfg.client_id)}',
         f'redirect_uri = {_fmt_value(cfg.redirect_uri)}',
         f'theme = {_fmt_value(cfg.theme)}',
+        f'visual_mode = {_fmt_value(cfg.visual_mode)}',
         f"poll_interval_seconds = {cfg.poll_interval_seconds}",
         f"daemon_poll_seconds = {cfg.daemon_poll_seconds}",
         f"skip_threshold_seconds = {cfg.skip_threshold_seconds}",
@@ -176,6 +182,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         cfg.client_id = str(raw.get("client_id", cfg.client_id))
         cfg.redirect_uri = str(raw.get("redirect_uri", cfg.redirect_uri))
         cfg.theme = str(raw.get("theme", cfg.theme))
+        cfg.visual_mode = str(raw.get("visual_mode", cfg.visual_mode))
         cfg.poll_interval_seconds = float(
             raw.get("poll_interval_seconds", cfg.poll_interval_seconds)
         )

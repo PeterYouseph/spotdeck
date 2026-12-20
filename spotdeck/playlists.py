@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -166,3 +169,35 @@ def bookmark_lyric_quote(
     with open(quotes_path, "a", encoding="utf-8") as fh:
         fh.write(entry)
     return quotes_path
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy text to the system clipboard across WSL, Linux (Wayland/X11), macOS, and Windows."""
+    candidates: list[list[str]] = []
+    if os.environ.get("WSL_DISTRO_NAME"):
+        candidates.append(["clip.exe"])
+    candidates.extend(
+        [
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["pbcopy"],
+            ["clip"],
+        ]
+    )
+    for cmd in candidates:
+        if shutil.which(cmd[0]):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=text.encode("utf-8"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return True
+            except OSError:
+                continue
+    return False

@@ -33,21 +33,26 @@ class Track:
     image_url: str = ""
     release_date: str = ""
     explicit: bool = False
+    album_id: str = ""
+    album_uri: str = ""
+    artist_ids: list[str] = field(default_factory=list)
 
     @property
     def artist_display(self) -> str:
         return ", ".join(self.artists) if self.artists else "Unknown Artist"
+
+    @property
+    def share_url(self) -> str:
+        return f"https://open.spotify.com/track/{self.id}" if self.id else ""
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "Track":
         album_obj = data.get("album") or {}
         images = album_obj.get("images") or []
         image_url = images[0].get("url", "") if images else ""
-        artists = [
-            str(a.get("name", ""))
-            for a in (data.get("artists") or [])
-            if isinstance(a, dict) and a.get("name")
-        ]
+        artist_objs = [a for a in (data.get("artists") or []) if isinstance(a, dict)]
+        artists = [str(a.get("name", "")) for a in artist_objs if a.get("name")]
+        artist_ids = [str(a.get("id", "")) for a in artist_objs if a.get("id")]
         return cls(
             id=str(data.get("id") or ""),
             uri=str(data.get("uri") or ""),
@@ -58,6 +63,9 @@ class Track:
             image_url=str(image_url),
             release_date=str(album_obj.get("release_date") or ""),
             explicit=bool(data.get("explicit", False)),
+            album_id=str(album_obj.get("id") or ""),
+            album_uri=str(album_obj.get("uri") or ""),
+            artist_ids=artist_ids,
         )
 
 
@@ -155,6 +163,11 @@ class SpotifyClientProtocol(Protocol):
     ) -> Playlist: ...
     def add_items_to_playlist(self, playlist_id: str, uris: list[str]) -> None: ...
     def replace_playlist_items(self, playlist_id: str, uris: list[str]) -> None: ...
+    def check_saved_tracks(self, track_ids: list[str]) -> list[bool]: ...
+    def save_tracks(self, track_ids: list[str]) -> None: ...
+    def remove_saved_tracks(self, track_ids: list[str]) -> None: ...
+    def get_saved_tracks(self, limit: int = 30) -> list[Track]: ...
+    def get_album_tracks(self, album_id: str) -> list[Track]: ...
 
 
 class SpotifyClient:
@@ -438,6 +451,68 @@ class SpotifyClient:
         if len(uris) > 100:
             self.add_items_to_playlist(playlist_id, uris[100:])
 
+    def check_saved_tracks(self, track_ids: list[str]) -> list[bool]:
+        clean = [tid for tid in track_ids if tid][:50]
+        if not clean:
+            return []
+        data = self._request("GET", "/me/tracks/contains", params={"ids": ",".join(clean)})
+        if isinstance(data, list):
+            return [bool(v) for v in data]
+        return [False] * len(clean)
+
+    def save_tracks(self, track_ids: list[str]) -> None:
+        clean = [tid for tid in track_ids if tid][:50]
+        if clean:
+            self._request("PUT", "/me/tracks", json_body={"ids": clean})
+
+    def remove_saved_tracks(self, track_ids: list[str]) -> None:
+        clean = [tid for tid in track_ids if tid][:50]
+        if clean:
+            self._request("DELETE", "/me/tracks", json_body={"ids": clean})
+
+    def get_saved_tracks(self, limit: int = 30) -> list[Track]:
+        safe_limit = max(1, min(50, int(limit)))
+        data = self._request("GET", "/me/tracks", params={"limit": safe_limit}) or {}
+        tracks: list[Track] = []
+        for entry in data.get("items") or []:
+            if isinstance(entry, dict):
+                t = entry.get("track")
+                if isinstance(t, dict) and t.get("id"):
+                    tracks.append(Track.from_api(t))
+        return tracks
+
+    def get_album_tracks(self, album_id: str) -> list[Track]:
+        album_meta = self._request("GET", f"/albums/{album_id}") or {}
+        album_name = str(album_meta.get("name") or "")
+        album_uri = str(album_meta.get("uri") or f"spotify:album:{album_id}")
+        images = album_meta.get("images") or []
+        image_url = str(images[0].get("url", "")) if images else ""
+        release_date = str(album_meta.get("release_date") or "")
+
+        tracks_obj = album_meta.get("tracks")
+        items = (tracks_obj or {}).get("items") if isinstance(tracks_obj, dict) else None
+        if not items:
+            paged = self._request("GET", f"/albums/{album_id}/tracks", params={"limit": 50}) or {}
+            items = paged.get("items") or []
+
+        tracks: list[Track] = []
+        for raw in items or []:
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            enriched = dict(raw)
+            enriched.setdefault(
+                "album",
+                {
+                    "id": album_id,
+                    "uri": album_uri,
+                    "name": album_name,
+                    "release_date": release_date,
+                    "images": [{"url": image_url}] if image_url else [],
+                },
+            )
+            tracks.append(Track.from_api(enriched))
+        return tracks
+
 
 class DemoSpotifyClient:
     """Offline interactive simulator so SpotDeck can be explored without API credentials."""
@@ -452,6 +527,9 @@ class DemoSpotifyClient:
                 album="WSL Nights",
                 duration_ms=214_000,
                 release_date="2025-11-04",
+                album_id="alb_1",
+                album_uri="spotify:album:alb_1",
+                artist_ids=["art_1"],
             ),
             Track(
                 id="demo_2",
@@ -461,6 +539,9 @@ class DemoSpotifyClient:
                 album="Deep Work Vol. 2",
                 duration_ms=192_000,
                 release_date="2026-01-19",
+                album_id="alb_2",
+                album_uri="spotify:album:alb_2",
+                artist_ids=["art_2", "art_3"],
             ),
             Track(
                 id="demo_3",
@@ -470,6 +551,9 @@ class DemoSpotifyClient:
                 album="Ship It",
                 duration_ms=185_000,
                 release_date="2025-07-12",
+                album_id="alb_3",
+                album_uri="spotify:album:alb_3",
+                artist_ids=["art_4"],
             ),
             Track(
                 id="demo_4",
@@ -479,6 +563,9 @@ class DemoSpotifyClient:
                 album="Pomodoro Sessions",
                 duration_ms=168_000,
                 release_date="2024-09-02",
+                album_id="alb_4",
+                album_uri="spotify:album:alb_4",
+                artist_ids=["art_5"],
             ),
             Track(
                 id="demo_5",
@@ -488,8 +575,12 @@ class DemoSpotifyClient:
                 album="Concurrency",
                 duration_ms=230_000,
                 release_date="2026-03-08",
+                album_id="alb_1",
+                album_uri="spotify:album:alb_1",
+                artist_ids=["art_1"],
             ),
         ]
+        self._saved_ids: set[str] = {"demo_1", "demo_5"}
         self._devices: list[Device] = [
             Device(
                 id="win_desktop",
@@ -607,6 +698,8 @@ class DemoSpotifyClient:
         if device_id:
             self.transfer_playback(device_id, play=True)
         if context_uri:
+            if context_uri.startswith("spotify:station:"):
+                raise SpotifyAPIError(404, "Station URI unsupported in demo simulator")
             self._context_uri = context_uri
             for pl, tracks in self._playlists.values():
                 if pl.uri == context_uri and tracks:
@@ -615,6 +708,12 @@ class DemoSpotifyClient:
                             self._idx = i
                             self._progress_ms = 0
                             break
+            if context_uri.startswith("spotify:album:"):
+                for i, c in enumerate(self._catalog):
+                    if c.album_uri == context_uri:
+                        self._idx = i
+                        self._progress_ms = 0
+                        break
         elif uris:
             target_uri = uris[0]
             for i, c in enumerate(self._catalog):
@@ -722,3 +821,19 @@ class DemoSpotifyClient:
         new_tracks = [by_uri[u] for u in uris if u in by_uri]
         self._playlists[playlist_id] = (pl, new_tracks)
         pl.total_tracks = len(new_tracks)
+
+    def check_saved_tracks(self, track_ids: list[str]) -> list[bool]:
+        return [tid in self._saved_ids for tid in track_ids]
+
+    def save_tracks(self, track_ids: list[str]) -> None:
+        self._saved_ids.update(tid for tid in track_ids if tid)
+
+    def remove_saved_tracks(self, track_ids: list[str]) -> None:
+        for tid in track_ids:
+            self._saved_ids.discard(tid)
+
+    def get_saved_tracks(self, limit: int = 30) -> list[Track]:
+        return [t for t in self._catalog if t.id in self._saved_ids][:limit]
+
+    def get_album_tracks(self, album_id: str) -> list[Track]:
+        return [t for t in self._catalog if t.album_id == album_id]
