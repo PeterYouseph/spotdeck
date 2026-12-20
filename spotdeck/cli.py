@@ -1,0 +1,475 @@
+"""Command-line interface for SpotDeck."""
+
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+import time
+from pathlib import Path
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from spotdeck import __version__
+from spotdeck.archiver import archive_playlist, format_cron_line
+from spotdeck.auth import AuthError, SpotifyAuthManager
+from spotdeck.config import AppConfig, load_config, save_config
+from spotdeck.db import HistoryDB
+from spotdeck.flow import (
+    FlowStateEngine,
+    install_git_post_commit_hook,
+    trigger_cli_hook,
+)
+from spotdeck.librespot import LibrespotManager
+from spotdeck.spotify import DemoSpotifyClient, SpotifyClient, SpotifyClientProtocol
+from spotdeck.tracker import ListeningTracker
+from spotdeck.webplayer import WebPlayerServer
+
+
+console = Console()
+
+
+def _build_client(cfg: AppConfig, demo: bool) -> SpotifyClientProtocol:
+    if demo:
+        return DemoSpotifyClient()
+    auth = SpotifyAuthManager(cfg.client_id, cfg.redirect_uri, cfg.token_path)
+    if not cfg.client_id or not auth.has_token:
+        raise AuthError(
+            "Spotify is not connected yet.\n"
+            "• Run `spotdeck auth` to connect your Spotify Premium account (2 mins, $0)\n"
+            "• Or run `spotdeck --demo` right now to explore the TUI offline!"
+        )
+    return SpotifyClient(auth)
+
+
+def cmd_auth(args: argparse.Namespace, cfg: AppConfig) -> int:
+    console.print(
+        Panel.fit(
+            "[bold #1DB954]SpotDeck · Zero-Infra Spotify PKCE Setup[/]\n\n"
+            "1. Open [bold]https://developer.spotify.com/dashboard[/]\n"
+            "2. Click [bold]Create app[/] (requires Spotify Premium)\n"
+            f"3. Set Redirect URI to: [bold cyan]{cfg.redirect_uri}[/]\n"
+            "4. Check [bold]Web API[/] and copy your [bold]Client ID[/] (no secret needed!)",
+            border_style="#1DB954",
+        )
+    )
+
+    client_id = (args.client_id or "").strip()
+    if not client_id:
+        existing = f" [{cfg.client_id}]" if cfg.client_id else ""
+        entered = console.input(f"Paste your Spotify Client ID{existing}: ").strip()
+        client_id = entered or cfg.client_id
+
+    if not client_id:
+        console.print("[red]No Client ID provided. Aborting.[/]")
+        return 1
+
+    cfg.client_id = client_id
+    saved_path = save_config(cfg)
+    console.print(f"[dim]Saved config to {saved_path}[/]")
+
+    auth = SpotifyAuthManager(cfg.client_id, cfg.redirect_uri, cfg.token_path)
+    try:
+        auth.login_interactive(
+            open_browser=not args.no_browser,
+            on_url=lambda url: console.print(
+                f"\nOpening browser for Spotify approval...\n[dim]If it doesn't open, paste this URL:\n{url}[/]\n"
+            ),
+        )
+    except AuthError as exc:
+        console.print(f"[bold red]Auth failed:[/] {exc}")
+        return 1
+
+    console.print(
+        f"[bold #1DB954]Connected![/] Token cached securely at {cfg.token_path}.\n"
+        "Run [bold]spotdeck[/] to launch the Terminal Cockpit!"
+    )
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace, cfg: AppConfig) -> int:
+    from spotdeck.tui import SpotDeckApp
+
+    db = HistoryDB(cfg.db_path)
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(Panel(str(exc), title="SpotDeck Setup Required", border_style="yellow"))
+        return 1
+
+    token_getter = client.auth.get_access_token if isinstance(client, SpotifyClient) else None
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=args.demo,
+        start_flow=args.flow,
+        start_speaker=getattr(args, "speaker", False),
+        start_web_speaker=getattr(args, "web_speaker", False),
+        token_getter=token_getter,
+    )
+    app.run()
+    return 0
+
+
+def cmd_daemon(args: argparse.Namespace, cfg: AppConfig) -> int:
+    db = HistoryDB(cfg.db_path)
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+    interval = float(args.interval or cfg.daemon_poll_seconds)
+    tracker = ListeningTracker(
+        db,
+        skip_threshold_seconds=cfg.skip_threshold_seconds,
+        skip_threshold_ratio=cfg.skip_threshold_ratio,
+    )
+    running = True
+
+    def _stop(_signum: int, _frame: object) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+
+    console.print(
+        f"[bold #1DB954]SpotDeck tracker daemon running[/] "
+        f"(poll={interval}s, db={cfg.db_path}). Press Ctrl+C to stop."
+    )
+    polls = 0
+    while running:
+        try:
+            state = client.get_playback()
+            committed = tracker.process_state(state)
+            if committed:
+                tag = "SKIP" if committed.skipped else "PLAY"
+                console.print(
+                    f"[{tag}] {committed.track_name} — {committed.artist_name} "
+                    f"({committed.played_ms // 1000}s)"
+                )
+        except Exception as exc:
+            console.print(f"[yellow]Poll warning:[/] {exc}")
+
+        polls += 1
+        if args.max_polls and polls >= args.max_polls:
+            break
+        for _ in range(int(max(1, interval * 2))):
+            if not running:
+                break
+            time.sleep(0.5)
+
+    flushed = tracker.flush()
+    if flushed:
+        console.print(f"[FLUSH] Saved final play: {flushed.track_name}")
+    console.print("[dim]SpotDeck daemon stopped cleanly.[/]")
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace, cfg: AppConfig) -> int:
+    db = HistoryDB(cfg.db_path)
+    if args.demo:
+        db.seed_demo_data_if_empty()
+
+    days = None if args.all else args.days
+    stats = db.get_stats(days=days, top_n=args.top)
+    window = "All Time" if days is None else f"Last {days} Days"
+
+    blocks = " ▁▂▃▄▅▆▇█"
+    peak = max(stats.hourly_counts) if stats.hourly_counts else 0
+    heatmap = "".join(
+        blocks[min(len(blocks) - 1, round((c / peak) * (len(blocks) - 1)))] if (peak and c > 0) else "·"
+        for c in stats.hourly_counts
+    )
+
+    console.print(
+        Panel.fit(
+            f"[bold #1DB954]Own Your Wrapped · {window}[/]\n"
+            f"Total Plays: [bold]{stats.total_plays}[/] "
+            f"({stats.completed_plays} full · {stats.skipped_plays} skipped · {stats.skip_rate_pct}% skip rate)\n"
+            f"Listening Time: [bold]{stats.total_minutes} min[/] ({stats.total_minutes / 60:.1f} hrs)\n"
+            f"Unique Library: [bold]{stats.unique_tracks}[/] tracks · [bold]{stats.unique_artists}[/] artists\n"
+            f"Listening Streak: [bold]{stats.current_streak_days}d[/] current · [bold]{stats.longest_streak_days}d[/] longest\n"
+            f"Flow State Focus: [bold]{stats.flow_focus_sessions}[/] sessions ({stats.flow_focus_minutes} min)\n"
+            f"24h Activity: [bold #1DB954]{heatmap}[/]  [dim](00..23h)[/]",
+            border_style="#1DB954",
+        )
+    )
+
+    if stats.top_tracks:
+        t_table = Table(title="Top Tracks")
+        t_table.add_column("#", style="dim", width=3)
+        t_table.add_column("Track", style="bold")
+        t_table.add_column("Artist", style="#1DB954")
+        t_table.add_column("Plays", justify="right")
+        t_table.add_column("Mins", justify="right")
+        for i, (name, artist, plays, mins) in enumerate(stats.top_tracks, start=1):
+            t_table.add_row(str(i), name, artist, str(plays), f"{mins:.1f}")
+        console.print(t_table)
+
+    if stats.top_artists:
+        a_table = Table(title="Top Artists")
+        a_table.add_column("#", style="dim", width=3)
+        a_table.add_column("Artist", style="bold")
+        a_table.add_column("Plays", justify="right")
+        a_table.add_column("Mins", justify="right")
+        for i, (artist, plays, mins) in enumerate(stats.top_artists, start=1):
+            a_table.add_row(str(i), artist, str(plays), f"{mins:.1f}")
+        console.print(a_table)
+
+    return 0
+
+
+def cmd_flow(args: argparse.Namespace, cfg: AppConfig) -> int:
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+    engine = FlowStateEngine(cfg.flow, client, db=HistoryDB(cfg.db_path))
+    if args.action == "focus":
+        st = engine.start_focus()
+    elif args.action == "break":
+        st = engine.start_break(long_break=args.long)
+    else:
+        st = engine.stop()
+    console.print(f"[bold #1DB954]Flow State ({st.phase.value}):[/] {st.last_action}")
+    return 0
+
+
+def cmd_hook(args: argparse.Namespace, cfg: AppConfig) -> int:
+    if args.event == "install-git":
+        repo = Path(args.repo or ".").resolve()
+        try:
+            hook_path = install_git_post_commit_hook(repo)
+            console.print(f"[bold #1DB954]Installed git post-commit hook:[/] {hook_path}")
+            return 0
+        except FileNotFoundError as exc:
+            console.print(f"[red]{exc}[/]")
+            return 1
+
+    try:
+        client = _build_client(cfg, demo=args.demo)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+    msg = trigger_cli_hook(
+        args.event,
+        client,
+        cfg,
+        override_target=args.target or "",
+        queue_only=args.queue,
+    )
+    console.print(msg)
+    return 0
+
+
+def cmd_archive(args: argparse.Namespace, cfg: AppConfig) -> int:
+    src = args.source or cfg.archiver.source_playlist
+    dst = args.target or cfg.archiver.archive_playlist
+
+    if args.cron:
+        console.print("[bold]Add this line to `crontab -e` for automatic Monday 09:00 backups:[/]")
+        console.print(format_cron_line(source_name=src, archive_name=dst))
+        return 0
+
+    try:
+        client = _build_client(cfg, demo=args.demo)
+        res = archive_playlist(client, src, dst, db=HistoryDB(cfg.db_path))
+    except Exception as exc:
+        console.print(f"[bold red]Archive error:[/] {exc}")
+        return 1
+
+    console.print(
+        f"[bold #1DB954]Archived '{res.source_name}' -> '{res.archive_name}'[/] "
+        f"(+{res.added_count} new, {res.skipped_duplicates} duplicates skipped, "
+        f"{res.total_source_tracks} total source tracks)."
+    )
+    return 0
+
+
+def cmd_speaker(args: argparse.Namespace, cfg: AppConfig) -> int:
+    mgr = LibrespotManager(cfg.librespot)
+    diag = mgr.diagnose()
+
+    if args.action == "cmd":
+        env = mgr.build_env()
+        prefix = f"LD_LIBRARY_PATH={env['LD_LIBRARY_PATH']} " if "LD_LIBRARY_PATH" in env else ""
+        console.print(prefix + " ".join(mgr.build_command(enable_oauth=args.oauth)))
+        return 0
+
+    if args.action == "login":
+        console.print(
+            Panel.fit(
+                f"[bold #1DB954]Starting WSL Native Spotify Speaker ('{cfg.librespot.device_name}')[/]\n\n"
+                "• A Spotify login URL will open in your Windows browser (or copy it from below).\n"
+                "• [bold yellow]WSL2 tip:[/] If Windows says '127.0.0.1 refused' after approving, copy the\n"
+                "  redirected URL from your browser address bar (`http://127.0.0.1:8889/login?code=...`)\n"
+                "  and paste it right into this terminal + press Enter!\n"
+                "• Once authorized, select [bold cyan]WSL-SpotDeck[/] in Spotify and audio will play from WSL.",
+                border_style="#1DB954",
+            )
+        )
+        try:
+            return mgr.run_foreground()
+        except FileNotFoundError as exc:
+            console.print(f"[red]{exc}[/]")
+            return 1
+
+    if args.action == "start":
+        ok, msg = mgr.start(enable_oauth=args.oauth)
+        console.print(f"[bold #1DB954]{msg}[/]" if ok else f"[yellow]{msg}[/]")
+        return 0 if ok else 1
+
+    console.print(
+        Panel.fit(
+            f"[bold #1DB954]WSL Native Speaker Diagnostics[/]\n"
+            f"WSL2: {'Yes' if diag.is_wsl else 'No'}  ·  WSLg Enabled: {'Yes' if diag.wslg_gui_enabled else 'No'}\n"
+            f"PulseAudio Socket: {'Ready' if diag.pulse_socket_present else 'Not visible'}\n"
+            f"Audio Engine: {diag.backend_engine or '[yellow]Not installed[/]'} ({diag.binary_path or '—'})\n"
+            f"Speaker Auth Cached: {'Yes' if diag.credentials_cached else '[yellow]No — run `spotdeck speaker login` once[/]'}\n\n"
+            f"[bold]Next step:[/]\n"
+            f"  spotdeck speaker login   [dim]# first-time OAuth + live foreground speaker[/]\n"
+            f"  spotdeck --speaker       [dim]# launch TUI with WSL speaker auto-started[/]",
+            border_style="#1DB954",
+        )
+    )
+    return 0
+
+
+def cmd_webplayer(args: argparse.Namespace, cfg: AppConfig) -> int:
+    token_getter = None
+    if not args.demo:
+        auth = SpotifyAuthManager(cfg.client_id, cfg.redirect_uri, cfg.token_path)
+        if not cfg.client_id or not auth.has_token:
+            console.print(
+                "[yellow]Spotify is not connected yet. Run `spotdeck auth` first (or pass `--demo`).[/]"
+            )
+            return 1
+        token_getter = auth.get_access_token
+
+    srv = WebPlayerServer(
+        token_getter=token_getter,
+        port=int(args.port),
+        demo_mode=args.demo,
+    )
+    _, msg = srv.start(open_browser=not args.no_browser)
+    console.print(
+        Panel.fit(
+            f"[bold #1DB954]SpotDeck Web Speaker (Official Spotify DRM)[/]\n\n"
+            f"URL: [bold cyan]{srv.url}[/]\n"
+            "1. Click [bold]Activate Audio & Connect[/] in the browser tab.\n"
+            "2. Control playback, synced lyrics & stats from [bold]spotdeck[/] in WSL.\n"
+            "Press Ctrl+C to stop.",
+            border_style="#1DB954",
+        )
+    )
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        console.print(f"\n[dim]{srv.stop()}[/]")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="spotdeck",
+        description="SpotDeck — Zero-infra WSL Terminal Spotify Cockpit, Tracker & Flow State Auto-DJ.",
+    )
+    parser.add_argument("--version", action="version", version=f"spotdeck {__version__}")
+    parser.add_argument("--demo", action="store_true", help="Run with offline interactive demo data")
+    parser.add_argument("--flow", action="store_true", help="Start Flow State Pomodoro immediately")
+    parser.add_argument("--web-speaker", action="store_true", help="Start Official-DRM Web Speaker automatically")
+    parser.add_argument("--speaker", action="store_true", help="Auto-start legacy WSL go-librespot speaker")
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_ui = sub.add_parser("ui", help="Launch the Textual Terminal Cockpit (default)")
+    p_ui.add_argument("--demo", action="store_true", help="Run in offline demo mode")
+    p_ui.add_argument("--flow", action="store_true", help="Start Flow State Pomodoro immediately")
+    p_ui.add_argument("--web-speaker", action="store_true", help="Start Official-DRM Web Speaker automatically")
+    p_ui.add_argument("--speaker", action="store_true", help="Auto-start legacy WSL go-librespot speaker")
+
+    p_auth = sub.add_parser("auth", help="Connect your Spotify Premium account via PKCE OAuth")
+    p_auth.add_argument("--client-id", default="", help="Spotify Developer Client ID")
+    p_auth.add_argument("--no-browser", action="store_true", help="Print URL instead of opening browser")
+
+    p_daemon = sub.add_parser("daemon", help="Run headless SQLite listening tracker daemon")
+    p_daemon.add_argument("--interval", type=float, default=None, help="Poll interval in seconds")
+    p_daemon.add_argument("--max-polls", type=int, default=0, help="Stop after N polls (0 = run forever)")
+    p_daemon.add_argument("--demo", action="store_true", help="Poll demo playback")
+
+    p_stats = sub.add_parser("stats", help="Show 'Own Your Wrapped' local SQLite analytics")
+    p_stats.add_argument("--days", type=int, default=30, help="Lookback window in days")
+    p_stats.add_argument("--all", action="store_true", help="Show all-time stats")
+    p_stats.add_argument("--top", type=int, default=8, help="Number of top tracks/artists")
+    p_stats.add_argument("--demo", action="store_true", help="Seed sample plays if DB is empty")
+
+    p_flow = sub.add_parser("flow", help="Trigger Flow State focus/break playlist switch")
+    p_flow.add_argument("action", choices=["focus", "break", "stop"])
+    p_flow.add_argument("--long", action="store_true", help="Use long break duration")
+    p_flow.add_argument("--demo", action="store_true")
+
+    p_hook = sub.add_parser("hook", help="Trigger dev/git hooks (build-pass, build-fail, commit, install-git)")
+    p_hook.add_argument("event", help="Hook event name or 'install-git'")
+    p_hook.add_argument("--target", default="", help="Override playlist/track name or Spotify URI")
+    p_hook.add_argument("--queue", action="store_true", help="Add track to queue instead of interrupting")
+    p_hook.add_argument("--repo", default=".", help="Git repo path for install-git")
+    p_hook.add_argument("--demo", action="store_true")
+
+    p_arch = sub.add_parser("archive", help="Archive Discover Weekly (or any playlist) without duplicates")
+    p_arch.add_argument("--source", default="", help="Source playlist name or ID")
+    p_arch.add_argument("--target", default="", help="Target archive playlist name or ID")
+    p_arch.add_argument("--cron", action="store_true", help="Print Monday 09:00 crontab entry")
+    p_arch.add_argument("--demo", action="store_true")
+
+    p_wp = sub.add_parser("webplayer", help="Run standalone Official-DRM SpotDeck Web Speaker")
+    p_wp.add_argument("--port", type=int, default=8890, help="Local port (default 8890)")
+    p_wp.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    p_wp.add_argument("--demo", action="store_true", help="Preview Web Speaker page in demo mode")
+
+    p_spk = sub.add_parser("speaker", help="Run/check legacy WSL Spotify speaker (go-librespot)")
+    p_spk.add_argument("action", nargs="?", default="status", choices=["status", "login", "start", "cmd"])
+    p_spk.add_argument("--oauth", action="store_true", help="Include OAuth flag (for Rust librespot)")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = load_config()
+
+    cmd = args.command
+    if cmd is None or cmd == "ui":
+        return cmd_ui(args, cfg)
+    if cmd == "auth":
+        return cmd_auth(args, cfg)
+    if cmd == "daemon":
+        return cmd_daemon(args, cfg)
+    if cmd == "stats":
+        return cmd_stats(args, cfg)
+    if cmd == "flow":
+        return cmd_flow(args, cfg)
+    if cmd == "hook":
+        return cmd_hook(args, cfg)
+    if cmd == "archive":
+        return cmd_archive(args, cfg)
+    if cmd == "speaker":
+        return cmd_speaker(args, cfg)
+    if cmd == "webplayer":
+        return cmd_webplayer(args, cfg)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
