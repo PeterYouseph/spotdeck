@@ -59,3 +59,45 @@ def test_spotify_client_raises_after_exhausting_429_retries(tmp_path: Path, monk
             client.get_devices()
 
     assert exc_info.value.status_code == 429
+
+
+def test_spotify_client_enforces_cooldown_without_rearming_long_retry_after(
+    tmp_path: Path, monkeypatch
+) -> None:
+    token_path = tmp_path / "token.json"
+    save_token(
+        TokenData(access_token="tok_test", token_type="Bearer", expires_at=9_999_999_999.0),
+        token_path,
+    )
+    auth = SpotifyAuthManager("cid", "http://127.0.0.1:8888/callback", token_path)
+    network_calls = {"n": 0}
+    sleeps: list[float] = []
+    monkeypatch.setattr("spotdeck.spotify.time.sleep", lambda s: sleeps.append(s))
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        network_calls["n"] += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "45"},
+            json={"error": {"status": 429, "message": "Too many requests"}},
+        )
+
+    with SpotifyClient(auth, max_retries=2, max_retry_wait=3.0) as client:
+        client._http = httpx.Client(
+            base_url="https://api.spotify.com/v1",
+            transport=httpx.MockTransport(handler),
+        )
+        # First call hits 429 with Retry-After=45 -> must NOT sleep/retry immediately!
+        with pytest.raises(SpotifyAPIError) as exc1:
+            client.get_devices()
+        assert exc1.value.status_code == 429
+        assert exc1.value.retry_after == 45.0
+        assert sleeps == []
+        assert network_calls["n"] == 1
+        assert client.rate_limit_remaining > 40.0
+
+        # Second call during cooldown must be blocked locally (0 extra network calls!)
+        with pytest.raises(SpotifyAPIError) as exc2:
+            client.get_playback()
+        assert exc2.value.status_code == 429
+        assert network_calls["n"] == 1

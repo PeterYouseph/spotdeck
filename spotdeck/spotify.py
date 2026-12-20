@@ -16,10 +16,13 @@ API_BASE = "https://api.spotify.com/v1"
 class SpotifyAPIError(RuntimeError):
     """Raised on Spotify Web API HTTP errors."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(
+        self, status_code: int, message: str, *, retry_after: float | None = None
+    ) -> None:
         super().__init__(f"Spotify API {status_code}: {message}")
         self.status_code = status_code
         self.message = message
+        self.retry_after = retry_after
 
 
 @dataclass
@@ -171,23 +174,28 @@ class SpotifyClientProtocol(Protocol):
 
 
 class SpotifyClient:
-    """Synchronous HTTP client for the 2026 Spotify Web API with 429 Retry-After backoff."""
+    """Synchronous HTTP client for the 2026 Spotify Web API with strict 429 cooldown."""
 
     def __init__(
         self,
         auth: SpotifyAuthManager,
         timeout: float = 8.0,
-        max_retries: int = 2,
+        max_retries: int = 1,
         max_retry_wait: float = 3.0,
     ) -> None:
         self.auth = auth
         self.max_retries = max_retries
         self.max_retry_wait = max_retry_wait
+        self._rate_limited_until: float = 0.0
         self._http = httpx.Client(
             base_url=API_BASE,
             timeout=timeout,
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=6),
         )
+
+    @property
+    def rate_limit_remaining(self) -> float:
+        return max(0.0, self._rate_limited_until - time.time())
 
     def __enter__(self) -> "SpotifyClient":
         return self
@@ -206,6 +214,16 @@ class SpotifyClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
+        # Never hammer Spotify while inside a Retry-After cooldown (prevents re-arming 429s)
+        remaining = self.rate_limit_remaining
+        if remaining > 0:
+            secs = max(1, int(round(remaining)))
+            raise SpotifyAPIError(
+                429,
+                f"Rate limit cooldown ({secs}s left)",
+                retry_after=remaining,
+            )
+
         attempt = 0
         while True:
             token = self.auth.get_access_token()
@@ -213,15 +231,31 @@ class SpotifyClient:
             resp = self._http.request(
                 method, path, params=params, json=json_body, headers=headers
             )
-            if resp.status_code == 429 and attempt < self.max_retries:
-                raw_wait = resp.headers.get("Retry-After", "1")
+            if resp.status_code == 429:
+                raw_wait = resp.headers.get("Retry-After", "10")
                 try:
-                    wait_sec = max(0.2, min(float(raw_wait), self.max_retry_wait))
+                    retry_after = max(1.0, float(raw_wait))
                 except ValueError:
-                    wait_sec = 1.0
-                time.sleep(wait_sec)
-                attempt += 1
-                continue
+                    retry_after = 10.0
+
+                # Only retry inline if Spotify asks for a short pause; otherwise honor full cooldown
+                if retry_after <= self.max_retry_wait and attempt < self.max_retries:
+                    time.sleep(retry_after)
+                    attempt += 1
+                    continue
+
+                self._rate_limited_until = time.time() + retry_after
+                msg = f"Too many requests — pausing API for {int(round(retry_after))}s"
+                try:
+                    err = resp.json().get("error", {})
+                    if isinstance(err, dict) and err.get("reason") == "QUOTA_EXCEEDED":
+                        msg = (
+                            f"Spotify Dev Mode quota exceeded — pausing API for "
+                            f"{int(round(retry_after))}s"
+                        )
+                except ValueError:
+                    pass
+                raise SpotifyAPIError(429, msg, retry_after=retry_after)
             break
 
         if resp.status_code == 204 or not resp.content:
