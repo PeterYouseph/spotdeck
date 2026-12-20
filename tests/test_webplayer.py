@@ -43,19 +43,52 @@ def test_webplayer_serves_sdk_enforces_nonce_and_accepts_heartbeat() -> None:
         assert data["demo"] is False
         assert data["access_token"] == "fake-access-token-123"
 
-        # Accepts browser ready heartbeat with valid nonce
+        # Accepts browser ready heartbeat with live next_tracks
         hb = httpx.post(
             f"{srv.url}api/status",
             headers=headers,
-            json={"ready": True, "device_id": "web_dev_999", "message": "Connected"},
+            json={
+                "ready": True,
+                "device_id": "web_dev_999",
+                "message": "Playing",
+                "current_track_id": "cur_1",
+                "next_tracks": [
+                    {
+                        "id": "nxt_1",
+                        "uri": "spotify:track:nxt_1",
+                        "name": "Up Next Track",
+                        "artists": ["Synth Artist"],
+                        "album": "Night Drive",
+                        "duration_ms": 200_000,
+                    }
+                ],
+            },
             timeout=5.0,
         )
         assert hb.status_code == 200
         st = srv.status()
         assert st.ready is True
         assert st.device_id == "web_dev_999"
+        assert st.current_track_id == "cur_1"
+        assert len(st.next_tracks) == 1
+        assert st.next_tracks[0].name == "Up Next Track"
     finally:
         srv.stop()
 
     assert srv.is_running is False
     assert srv.status().ready is False
+    assert srv.status().next_tracks == []
+
+
+def test_webplayer_start_is_idempotent_and_opens_browser_only_once(monkeypatch) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr("spotdeck.webplayer.open_url_in_browser", lambda u: opened.append(u) or True)
+
+    srv = WebPlayerServer(port=0, demo_mode=True)
+    try:
+        srv.start(open_browser=True)
+        srv.start(open_browser=True)
+        srv.start(open_browser=True)
+        assert len(opened) == 1
+    finally:
+        srv.stop()

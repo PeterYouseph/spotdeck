@@ -8,11 +8,12 @@ import os
 import secrets
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable
+from typing import Any, Callable
 
 from spotdeck.auth import open_url_in_browser
+from spotdeck.spotify import Track
 
 
 def _is_local_client(ip_str: str) -> bool:
@@ -98,7 +99,7 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
       return await resp.json();
     }
 
-    async function reportStatus(ready, message) {
+    async function reportStatus(ready, message, extra = {}) {
       try {
         await fetch("/api/status", {
           method: "POST",
@@ -106,7 +107,7 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
             "Content-Type": "application/json",
             "X-SpotDeck-Nonce": SESSION_NONCE,
           },
-          body: JSON.stringify({ ready, device_id: deviceId, message }),
+          body: JSON.stringify({ ready, device_id: deviceId, message, ...extra }),
         });
       } catch (_) {}
     }
@@ -179,6 +180,19 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
         const artists = (t.artists || []).map(a => a.name).join(", ");
         const icon = state.paused ? "⏸" : "▶";
         nowEl.textContent = `${icon} ${t.name} — ${artists}`;
+
+        const nextTracks = (state.track_window.next_tracks || []).map((nt) => ({
+          id: nt.id || "",
+          uri: nt.uri || "",
+          name: nt.name || "Unknown Track",
+          artists: (nt.artists || []).map((a) => a.name).filter(Boolean),
+          album: (nt.album && nt.album.name) || "",
+          duration_ms: nt.duration_ms || 0,
+        }));
+        reportStatus(true, state.paused ? "Paused" : "Playing", {
+          current_track_id: t.id || "",
+          next_tracks: nextTracks,
+        });
       });
 
       player.addListener("authentication_error", ({ message }) => {
@@ -230,6 +244,8 @@ class WebPlayerStatus:
     device_name: str = "SpotDeck Web Speaker"
     message: str = "Stopped"
     last_heartbeat: float = 0.0
+    current_track_id: str = ""
+    next_tracks: list[Track] = field(default_factory=list)
 
 
 class WebPlayerServer:
@@ -276,13 +292,13 @@ class WebPlayerServer:
                 device_name=self.device_name,
                 message=self._status.message,
                 last_heartbeat=self._status.last_heartbeat,
+                current_track_id=self._status.current_track_id,
+                next_tracks=list(self._status.next_tracks),
             )
 
     def start(self, open_browser: bool = True) -> tuple[bool, str]:
         if self.is_running:
-            if open_browser:
-                open_url_in_browser(self.url)
-            return True, f"Web Speaker running at {self.url}"
+            return True, f"Web Speaker already running at {self.url}"
 
         parent = self
 
@@ -356,18 +372,40 @@ class WebPlayerServer:
                 if not self._check_nonce():
                     return
                 length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(min(length, 4096))
+                raw = self.rfile.read(min(length, 32768))
                 try:
                     data = json.loads(raw.decode("utf-8"))
                 except ValueError:
                     self.send_response(400)
                     self.end_headers()
                     return
+                raw_next: Any = data.get("next_tracks")
+                parsed_next: list[Track] | None = None
+                if isinstance(raw_next, list):
+                    parsed_next = []
+                    for item in raw_next:
+                        if isinstance(item, dict) and item.get("name"):
+                            artists_raw = item.get("artists") or []
+                            artists = [str(a) for a in artists_raw if a]
+                            parsed_next.append(
+                                Track(
+                                    id=str(item.get("id") or ""),
+                                    uri=str(item.get("uri") or ""),
+                                    name=str(item.get("name") or "Unknown Track"),
+                                    artists=artists,
+                                    album=str(item.get("album") or ""),
+                                    duration_ms=int(item.get("duration_ms") or 0),
+                                )
+                            )
                 with parent._lock:
                     parent._status.ready = bool(data.get("ready", False))
                     parent._status.device_id = str(data.get("device_id") or "")
                     parent._status.message = str(data.get("message") or "Connected")
                     parent._status.last_heartbeat = time.time()
+                    if "current_track_id" in data:
+                        parent._status.current_track_id = str(data.get("current_track_id") or "")
+                    if parsed_next is not None:
+                        parent._status.next_tracks = parsed_next
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -409,4 +447,6 @@ class WebPlayerServer:
             self._status.ready = False
             self._status.device_id = ""
             self._status.message = "Stopped"
+            self._status.current_track_id = ""
+            self._status.next_tracks = []
         return "Stopped SpotDeck Web Speaker."
