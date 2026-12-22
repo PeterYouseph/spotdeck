@@ -20,6 +20,8 @@ def _skip_badge(skip_rate: float) -> str:
 def render_wrapped_html(stats: StatsSummary) -> str:
     """Render a zero-dependency, XSS-safe dark-mode Wrapped HTML report."""
     window = f"Last {stats.days} Days" if stats.days else "All Time"
+    if stats.provider_filter:
+        window = f"{window} · {stats.provider_filter.capitalize()}"
     generated = datetime.now().strftime("%Y-%m-%d %H:%M")
     hours = stats.total_minutes / 60.0
     badge = _skip_badge(stats.skip_rate_pct)
@@ -61,6 +63,23 @@ def render_wrapped_html(stats: StatsSummary) -> str:
         )
     if not artist_rows:
         artist_rows.append("<tr><td colspan='4' class='sub'>No artists logged yet.</td></tr>")
+
+    provider_section = ""
+    if stats.provider_breakdown:
+        prov_rows = []
+        for idx, (prov, plays, mins) in enumerate(stats.provider_breakdown, start=1):
+            prov_rows.append(
+                "<tr>"
+                f"<td class='rank'>{idx}</td>"
+                f"<td><strong>{html.escape(prov.capitalize())}</strong></td>"
+                f"<td class='num'>{plays} plays</td>"
+                f"<td class='num'>{mins:.1f}m</td>"
+                "</tr>"
+            )
+        provider_section = (
+            "<section class='card'><h2>Music Services Breakdown</h2>"
+            f"<table>{''.join(prov_rows)}</table></section>"
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -118,6 +137,8 @@ def render_wrapped_html(stats: StatsSummary) -> str:
       <h2>24-Hour Listening Activity</h2>
       <div class="chart">{"".join(hour_bars)}</div>
     </section>
+
+    {provider_section}
 
     <section class="two-col">
       <div class="card">

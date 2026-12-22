@@ -5,13 +5,14 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-from spotdeck.db import HistoryDB, PlayRecord
+from spotdeck.db import HistoryDB, PlayRecord, infer_provider_from_uri
 from spotdeck.spotify import PlaybackState, Track
 
 
 @dataclass
 class _ActiveSession:
     track: Track
+    provider: str
     device_name: str
     context_uri: str
     started_at: float
@@ -38,7 +39,11 @@ class ListeningTracker:
         self._active: _ActiveSession | None = None
 
     def process_state(
-        self, state: PlaybackState | None, now: float | None = None
+        self,
+        state: PlaybackState | None,
+        now: float | None = None,
+        *,
+        provider: str = "",
     ) -> PlayRecord | None:
         """Ingest a PlaybackState snapshot; returns a PlayRecord when a play is committed."""
         ts = now if now is not None else time.time()
@@ -49,11 +54,15 @@ class ListeningTracker:
 
         track = state.track
         device_name = state.device.name if state.device else ""
+        resolved_provider = (provider or "").strip().lower() or infer_provider_from_uri(
+            track.uri, device_name
+        )
 
         if self._active is None:
             if state.is_playing:
                 self._active = _ActiveSession(
                     track=track,
+                    provider=resolved_provider,
                     device_name=device_name,
                     context_uri=state.context_uri,
                     started_at=ts,
@@ -65,7 +74,7 @@ class ListeningTracker:
             return None
 
         # Same track?
-        if self._active.track.id == track.id:
+        if self._active.track.id == track.id and self._active.provider == resolved_provider:
             # Detect track replay (e.g., jumped back from near end to near start)
             replayed = (
                 self._active.accumulated_ms >= self.min_log_ms
@@ -77,6 +86,7 @@ class ListeningTracker:
                 committed = self._commit_active(ended_at=ts)
                 self._active = _ActiveSession(
                     track=track,
+                    provider=resolved_provider,
                     device_name=device_name,
                     context_uri=state.context_uri,
                     started_at=ts,
@@ -119,6 +129,7 @@ class ListeningTracker:
         if state.is_playing:
             self._active = _ActiveSession(
                 track=track,
+                provider=resolved_provider,
                 device_name=device_name,
                 context_uri=state.context_uri,
                 started_at=ts,
@@ -160,6 +171,7 @@ class ListeningTracker:
         )
 
         record = PlayRecord(
+            provider=active.provider,
             track_id=active.track.id,
             track_uri=active.track.uri,
             track_name=active.track.name,

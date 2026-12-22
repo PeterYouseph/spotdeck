@@ -13,6 +13,7 @@ from typing import Any
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS plays (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL DEFAULT 'spotify',
     track_id TEXT NOT NULL,
     track_uri TEXT NOT NULL,
     track_name TEXT NOT NULL,
@@ -51,6 +52,32 @@ CREATE TABLE IF NOT EXISTS flow_sessions (
 """
 
 
+def infer_provider_from_uri(track_uri: str, device_name: str = "") -> str:
+    """Infer canonical provider ID from a track URI or device name."""
+    uri = (track_uri or "").strip().lower()
+    if uri.startswith("spotify:"):
+        return "spotify"
+    if uri.startswith("audius:"):
+        return "audius"
+    if uri.startswith("radio:"):
+        return "radio"
+    if uri.startswith("local:"):
+        return "local"
+    if uri.startswith("youtube:"):
+        return "youtube"
+    if uri.startswith("archive:"):
+        return "archive"
+    if uri.startswith("subsonic:"):
+        return "subsonic"
+    if uri.startswith("jellyfin:"):
+        return "jellyfin"
+    dev = (device_name or "").strip().lower()
+    for candidate in ("audius", "radio", "local", "youtube", "archive", "subsonic", "jellyfin"):
+        if candidate in dev:
+            return candidate
+    return "spotify"
+
+
 @dataclass
 class PlayRecord:
     track_id: str
@@ -65,6 +92,7 @@ class PlayRecord:
     context_uri: str
     started_at: float
     ended_at: float
+    provider: str = ""
 
 
 @dataclass
@@ -85,6 +113,12 @@ class StatsSummary:
     recent_plays: list[dict[str, Any]]
     flow_focus_sessions: int
     flow_focus_minutes: int
+    provider_filter: str | None = None
+    provider_breakdown: list[tuple[str, int, float]] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.provider_breakdown is None:
+            self.provider_breakdown = []
 
 
 class HistoryDB:
@@ -104,18 +138,48 @@ class HistoryDB:
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn, conn:
             conn.executescript(SCHEMA_SQL)
+            # Idempotent migration for pre-multi-provider history.db files
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(plays)").fetchall()
+            }
+            if "provider" not in cols:
+                conn.execute(
+                    "ALTER TABLE plays ADD COLUMN provider TEXT NOT NULL DEFAULT ''"
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_plays_provider ON plays(provider)"
+            )
+            missing = conn.execute(
+                "SELECT id, track_uri, device_name FROM plays WHERE provider = ''"
+            ).fetchall()
+            if missing:
+                conn.executemany(
+                    "UPDATE plays SET provider = ? WHERE id = ?",
+                    [
+                        (
+                            infer_provider_from_uri(str(r["track_uri"]), str(r["device_name"])),
+                            int(r["id"]),
+                        )
+                        for r in missing
+                    ],
+                )
 
     def record_play(self, play: PlayRecord) -> int:
+        provider = (play.provider or "").strip().lower() or infer_provider_from_uri(
+            play.track_uri, play.device_name
+        )
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO plays (
-                    track_id, track_uri, track_name, artist_name, album_name,
+                    provider, track_id, track_uri, track_name, artist_name, album_name,
                     duration_ms, played_ms, skipped, device_name, context_uri,
                     started_at, ended_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    provider,
                     play.track_id,
                     play.track_uri,
                     play.track_name,
@@ -195,22 +259,37 @@ class HistoryDB:
                 ),
             )
 
-    def get_stats(self, days: int | None = 30, top_n: int = 8) -> StatsSummary:
+    def get_stats(
+        self,
+        days: int | None = 30,
+        top_n: int = 8,
+        provider: str | None = None,
+    ) -> StatsSummary:
         cutoff = time.time() - (days * 86400) if days is not None else 0.0
+        prov_filter = (provider or "").strip().lower()
+        if prov_filter in ("", "all"):
+            prov_filter = ""
+
+        where_clause = "WHERE started_at >= ?"
+        where_params: tuple[Any, ...] = (cutoff,)
+        if prov_filter:
+            where_clause += " AND provider = ?"
+            where_params = (cutoff, prov_filter)
+
         with closing(self._connect()) as conn:
             totals = conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total_plays,
                     SUM(CASE WHEN skipped = 0 THEN 1 ELSE 0 END) AS completed_plays,
                     SUM(CASE WHEN skipped = 1 THEN 1 ELSE 0 END) AS skipped_plays,
                     COALESCE(SUM(played_ms), 0) AS total_ms,
-                    COUNT(DISTINCT track_id) AS unique_tracks,
-                    COUNT(DISTINCT artist_name) AS unique_artists
+                    COUNT(DISTINCT LOWER(TRIM(track_name)) || '||' || LOWER(TRIM(artist_name))) AS unique_tracks,
+                    COUNT(DISTINCT LOWER(TRIM(artist_name))) AS unique_artists
                 FROM plays
-                WHERE started_at >= ?
+                {where_clause}
                 """,
-                (cutoff,),
+                where_params,
             ).fetchone()
 
             total_plays = int(totals["total_plays"] or 0)
@@ -219,17 +298,20 @@ class HistoryDB:
             skip_rate = (skipped_plays / total_plays * 100.0) if total_plays else 0.0
             total_minutes = round(float(totals["total_ms"] or 0) / 60000.0, 1)
 
+            # Canonical track linking across providers by normalized (track_name, artist_name)
             top_track_rows = conn.execute(
-                """
-                SELECT track_name, artist_name, COUNT(*) AS cnt,
+                f"""
+                SELECT MIN(track_name) AS track_name,
+                       MIN(artist_name) AS artist_name,
+                       COUNT(*) AS cnt,
                        COALESCE(SUM(played_ms), 0) / 60000.0 AS mins
                 FROM plays
-                WHERE started_at >= ?
-                GROUP BY track_id, track_name, artist_name
+                {where_clause}
+                GROUP BY LOWER(TRIM(track_name)), LOWER(TRIM(artist_name))
                 ORDER BY cnt DESC, mins DESC
                 LIMIT ?
                 """,
-                (cutoff, top_n),
+                (*where_params, top_n),
             ).fetchall()
             top_tracks = [
                 (r["track_name"], r["artist_name"], int(r["cnt"]), round(float(r["mins"]), 1))
@@ -237,26 +319,44 @@ class HistoryDB:
             ]
 
             top_artist_rows = conn.execute(
-                """
-                SELECT artist_name, COUNT(*) AS cnt,
+                f"""
+                SELECT MIN(artist_name) AS artist_name,
+                       COUNT(*) AS cnt,
                        COALESCE(SUM(played_ms), 0) / 60000.0 AS mins
                 FROM plays
-                WHERE started_at >= ?
-                GROUP BY artist_name
+                {where_clause}
+                GROUP BY LOWER(TRIM(artist_name))
                 ORDER BY cnt DESC, mins DESC
                 LIMIT ?
                 """,
-                (cutoff, top_n),
+                (*where_params, top_n),
             ).fetchall()
             top_artists = [
                 (r["artist_name"], int(r["cnt"]), round(float(r["mins"]), 1))
                 for r in top_artist_rows
             ]
 
+            # Service breakdown across all providers within the same time window
+            prov_rows = conn.execute(
+                """
+                SELECT provider, COUNT(*) AS cnt,
+                       COALESCE(SUM(played_ms), 0) / 60000.0 AS mins
+                FROM plays
+                WHERE started_at >= ?
+                GROUP BY provider
+                ORDER BY cnt DESC, mins DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+            provider_breakdown = [
+                (str(r["provider"] or "spotify"), int(r["cnt"]), round(float(r["mins"]), 1))
+                for r in prov_rows
+            ]
+
             all_timestamps = [
                 float(r["started_at"])
                 for r in conn.execute(
-                    "SELECT started_at FROM plays WHERE started_at >= ?", (cutoff,)
+                    f"SELECT started_at FROM plays {where_clause}", where_params
                 ).fetchall()
             ]
             hourly = [0] * 24
@@ -264,21 +364,30 @@ class HistoryDB:
                 hour = datetime.fromtimestamp(ts).hour
                 hourly[hour] += 1
 
-            # Streaks computed over all recorded history
-            all_day_rows = conn.execute("SELECT started_at FROM plays").fetchall()
+            # Streaks computed over recorded history (filtered if provider specified)
+            if prov_filter:
+                all_day_rows = conn.execute(
+                    "SELECT started_at FROM plays WHERE provider = ?", (prov_filter,)
+                ).fetchall()
+            else:
+                all_day_rows = conn.execute("SELECT started_at FROM plays").fetchall()
             active_days = sorted(
                 {datetime.fromtimestamp(float(r["started_at"])).date() for r in all_day_rows}
             )
             current_streak, longest_streak = _compute_streaks(active_days)
 
+            recent_where = "WHERE provider = ?" if prov_filter else ""
+            recent_params: tuple[Any, ...] = (prov_filter,) if prov_filter else ()
             recent_rows = conn.execute(
-                """
-                SELECT track_name, artist_name, played_ms, duration_ms,
+                f"""
+                SELECT provider, track_name, artist_name, played_ms, duration_ms,
                        skipped, device_name, started_at
                 FROM plays
+                {recent_where}
                 ORDER BY started_at DESC
                 LIMIT 15
-                """
+                """,
+                recent_params,
             ).fetchall()
             recent_plays = [dict(r) for r in recent_rows]
 
@@ -308,6 +417,8 @@ class HistoryDB:
             recent_plays=recent_plays,
             flow_focus_sessions=int(flow_row["cnt"] or 0),
             flow_focus_minutes=int(flow_row["mins"] or 0),
+            provider_filter=prov_filter or None,
+            provider_breakdown=provider_breakdown,
         )
 
     def seed_demo_data_if_empty(self) -> int:
