@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
+import mimetypes
 import os
 import secrets
 import threading
@@ -11,6 +13,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
 from spotdeck.auth import open_url_in_browser
@@ -64,7 +67,7 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>● SpotDeck Web Speaker</h1>
-    <p class="sub">Official Spotify DRM &amp; Audius direct audio bridge for your Terminal Cockpit</p>
+    <p class="sub">Unified audio bridge — Spotify DRM, Direct Streams (Audius / Radio / Local / Archive / Subsonic / Jellyfin) &amp; YouTube IFrame</p>
     <div class="status">
       <div id="status-line">Initializing Web Speaker…</div>
       <div id="now-playing" class="now"></div>
@@ -74,9 +77,10 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
       <button id="btn-transfer" class="secondary" disabled>Switch Spotify Here</button>
     </div>
     <audio id="direct-audio" preload="auto" crossorigin="anonymous" style="display:none"></audio>
+    <div id="yt-player-host" style="margin-top:12px; display:none; border-radius:10px; overflow:hidden;"></div>
     <p class="hint">
-      Keep this tab open (you can minimize it) while controlling Spotify or Audius
-      playback, synced lyrics, stats, and Flow State from <code>spotdeck</code> in your terminal.
+      Keep this tab open (you can minimize it) while controlling playback, synced lyrics,
+      stats, and Flow State from <code>spotdeck</code> in your terminal.
     </p>
   </div>
 
@@ -87,6 +91,7 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
     const btnActivate = document.getElementById("btn-activate");
     const btnTransfer = document.getElementById("btn-transfer");
     const directAudio = document.getElementById("direct-audio");
+    const ytHost = document.getElementById("yt-player-host");
 
     const SESSION_NONCE = "__SPOTDECK_NONCE__";
     let player = null;
@@ -96,6 +101,14 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
     let directTrackLabel = "";
     let directVolumePercent = 80;
     let directLastReportAt = 0;
+    let ytPlayer = null;
+    let ytReady = false;
+    let ytApiLoading = false;
+    let ytPendingPlay = null;
+    let ytVideoId = "";
+    let ytLabel = "";
+    let ytVolumePercent = 80;
+    let ytPollTimer = null;
     let commandPollerStarted = false;
 
     async function fetchTokenInfo() {
@@ -152,25 +165,156 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
       } catch (_) {}
     }
 
+    async function reportYtStatus(extra = {}) {
+      try {
+        let posMs = 0;
+        let durMs = 0;
+        let playing = false;
+        let volPct = ytVolumePercent;
+        if (ytPlayer && ytReady) {
+          try {
+            const st = ytPlayer.getPlayerState();
+            playing = st === 1;
+            const ct = ytPlayer.getCurrentTime();
+            const du = ytPlayer.getDuration();
+            if (Number.isFinite(ct)) posMs = Math.max(0, Math.round(ct * 1000));
+            if (Number.isFinite(du)) durMs = Math.max(0, Math.round(du * 1000));
+            const v = ytPlayer.getVolume();
+            if (Number.isFinite(v)) volPct = Math.max(0, Math.min(100, Math.round(v)));
+          } catch (_) {}
+        }
+        await fetch("/api/yt/status", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-SpotDeck-Nonce": SESSION_NONCE,
+          },
+          body: JSON.stringify({
+            ready: true,
+            video_id: ytVideoId,
+            playing,
+            position_ms: posMs,
+            duration_ms: durMs,
+            volume_percent: volPct,
+            ended: false,
+            ...extra,
+          }),
+        });
+      } catch (_) {}
+    }
+
+    function stopYouTubeAudio() {
+      if (ytPollTimer) { clearInterval(ytPollTimer); ytPollTimer = null; }
+      if (ytPlayer && ytReady) {
+        try { ytPlayer.stopVideo(); } catch (_) {}
+      }
+      ytHost.style.display = "none";
+    }
+
+    function ensureYouTubePlayer(onReadyCb) {
+      if (ytPlayer && ytReady) {
+        onReadyCb();
+        return;
+      }
+      ytPendingPlay = onReadyCb;
+      ytHost.style.display = "block";
+      if (!document.getElementById("yt-iframe-target")) {
+        const inner = document.createElement("div");
+        inner.id = "yt-iframe-target";
+        ytHost.appendChild(inner);
+      }
+      if (window.YT && window.YT.Player) {
+        createYouTubePlayer();
+        return;
+      }
+      if (!ytApiLoading) {
+        ytApiLoading = true;
+        window.onYouTubeIframeAPIReady = () => createYouTubePlayer();
+        const tag = document.createElement("script");
+        tag.src = "https://www.youtube.com/iframe_api";
+        document.head.appendChild(tag);
+      }
+    }
+
+    function createYouTubePlayer() {
+      if (ytPlayer) return;
+      ytPlayer = new window.YT.Player("yt-iframe-target", {
+        height: "180",
+        width: "100%",
+        playerVars: { autoplay: 1, controls: 1, playsinline: 1 },
+        events: {
+          onReady: () => {
+            ytReady = true;
+            ytPlayer.setVolume(ytVolumePercent);
+            if (ytPendingPlay) {
+              const fn = ytPendingPlay;
+              ytPendingPlay = null;
+              fn();
+            }
+          },
+          onStateChange: (ev) => {
+            if (ev.data === 1) {
+              if (ytLabel) nowEl.textContent = "▶ [YouTube] " + ytLabel;
+              reportYtStatus({ playing: true, ended: false });
+            } else if (ev.data === 2) {
+              if (ytLabel) nowEl.textContent = "⏸ [YouTube] " + ytLabel;
+              reportYtStatus({ playing: false, ended: false });
+            } else if (ev.data === 0) {
+              reportYtStatus({ playing: false, ended: true });
+            }
+          },
+          onError: (ev) => {
+            reportYtStatus({ playing: false, error: "YouTube player error (code " + ev.data + ")" });
+          },
+        },
+      });
+    }
+
+    async function playYouTube(cmdVal) {
+      if (!cmdVal || !cmdVal.video_id) return;
+      if (player) { try { await player.pause(); } catch (_) {} }
+      stopDirectAudio();
+      ytVideoId = cmdVal.video_id;
+      ytLabel = cmdVal.label || "YouTube Track";
+      if (typeof cmdVal.volume_percent === "number") {
+        ytVolumePercent = Math.max(0, Math.min(100, Math.round(cmdVal.volume_percent)));
+      }
+      statusEl.textContent = "Streaming YouTube via Official IFrame Player";
+      nowEl.textContent = "▶ [YouTube] " + ytLabel;
+      ensureYouTubePlayer(() => {
+        ytHost.style.display = "block";
+        ytPlayer.setVolume(ytVolumePercent);
+        ytPlayer.loadVideoById(ytVideoId);
+        if (ytPollTimer) clearInterval(ytPollTimer);
+        ytPollTimer = setInterval(() => {
+          if (ytPlayer && ytReady && ytPlayer.getPlayerState() === 1) {
+            reportYtStatus();
+          }
+        }, 1000);
+        reportYtStatus({ playing: true, position_ms: 0, ended: false });
+      });
+    }
+
     async function playDirectAudio(cmdVal) {
       if (!cmdVal || !cmdVal.url) return;
       if (player) {
         try { await player.pause(); } catch (_) {}
       }
+      stopYouTubeAudio();
       stopDirectAudio();
       directTrackId = cmdVal.track_id || "";
-      directTrackLabel = cmdVal.label || "Audius Track";
+      directTrackLabel = cmdVal.label || "Audio Track";
       if (typeof cmdVal.volume_percent === "number") {
         directVolumePercent = Math.max(0, Math.min(100, Math.round(cmdVal.volume_percent)));
       }
       directAudio.volume = directVolumePercent / 100;
       directAudio.src = cmdVal.url;
       directAudio.play().catch((err) => {
-        statusEl.textContent = "Click 'Activate Audio' to allow Audius playback (" + err.message + ")";
+        statusEl.textContent = "Click 'Activate Audio' to allow playback (" + err.message + ")";
         reportAudioStatus({ error: err.message });
       });
-      statusEl.textContent = "Streaming Audius audio via Web Speaker";
-      nowEl.textContent = "▶ [Audius] " + directTrackLabel;
+      statusEl.textContent = "Streaming audio via SpotDeck Web Speaker";
+      nowEl.textContent = "▶ " + directTrackLabel;
       reportAudioStatus({ playing: true, position_ms: 0, ended: false });
     }
 
@@ -225,6 +369,24 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
       } else if (cmd.action === "audio_stop") {
         stopDirectAudio();
         reportAudioStatus({ playing: false, ended: false });
+      } else if (cmd.action === "yt_play") {
+        await playYouTube(cmd.value);
+      } else if (cmd.action === "yt_pause") {
+        if (ytPlayer && ytReady) ytPlayer.pauseVideo();
+        reportYtStatus({ playing: false });
+      } else if (cmd.action === "yt_resume") {
+        if (ytPlayer && ytReady) ytPlayer.playVideo();
+        reportYtStatus({ playing: true });
+      } else if (cmd.action === "yt_seek") {
+        if (ytPlayer && ytReady) ytPlayer.seekTo(Math.max(0, (Number(cmd.value) || 0) / 1000), true);
+        reportYtStatus();
+      } else if (cmd.action === "yt_volume") {
+        ytVolumePercent = Math.max(0, Math.min(100, Math.round(Number(cmd.value) || 0)));
+        if (ytPlayer && ytReady) ytPlayer.setVolume(ytVolumePercent);
+        reportYtStatus({ volume_percent: ytVolumePercent });
+      } else if (cmd.action === "yt_stop") {
+        stopYouTubeAudio();
+        reportYtStatus({ playing: false, ended: false });
       } else if (player && !demoMode) {
         if (cmd.action === "toggle_play" || cmd.action === "resume") {
           const st = await player.getCurrentState().catch(() => null);
@@ -496,8 +658,21 @@ class DirectAudioStatus:
     last_heartbeat: float = 0.0
 
 
+@dataclass
+class YouTubeWebStatus:
+    ready: bool = False
+    playing: bool = False
+    video_id: str = ""
+    position_ms: int = 0
+    duration_ms: int = 0
+    volume_percent: int = 80
+    ended: bool = False
+    error: str = ""
+    last_heartbeat: float = 0.0
+
+
 class WebPlayerServer:
-    """Embedded local HTTP server hosting Spotify's official Web Playback SDK & Audius direct audio."""
+    """Embedded local HTTP server hosting Spotify DRM SDK, direct HTML5 audio, local file Range streaming, and YouTube IFrame."""
 
     def __init__(
         self,
@@ -518,8 +693,57 @@ class WebPlayerServer:
         self._stopping = False
         self._status = WebPlayerStatus(device_name=device_name)
         self._audio_status = DirectAudioStatus()
+        self._yt_status = YouTubeWebStatus()
+        self._local_files: dict[str, Path] = {}
         self._commands: list[dict[str, Any]] = []
         self._nonce: str = secrets.token_urlsafe(32)
+
+    def register_local_file(self, path: Path) -> str:
+        """Allowlist a local audio file and return its nonce-protected local HTTP URL."""
+        resolved = path.expanduser().resolve()
+        file_id = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+        with self._lock:
+            self._local_files[file_id] = resolved
+        qs = urllib.parse.urlencode({"id": file_id, "nonce": self._nonce})
+        return f"{self.url}api/local/file?{qs}"
+
+    def enqueue_youtube_command(self, action: str, value: Any = None) -> bool:
+        """Queue an Official YouTube IFrame command for the Web Speaker browser tab."""
+        with self._lock:
+            if not self.is_running:
+                return False
+            if action == "yt_volume" and value is not None:
+                try:
+                    self._yt_status.volume_percent = max(0, min(100, int(round(float(value)))))
+                except (TypeError, ValueError):
+                    pass
+            if action == "yt_play":
+                self._yt_status.ended = False
+                self._yt_status.error = ""
+            self._commands.append({"action": action, "value": value})
+            self._cmd_cond.notify_all()
+            return True
+
+    def youtube_status(self) -> YouTubeWebStatus:
+        with self._lock:
+            return YouTubeWebStatus(
+                ready=self._yt_status.ready,
+                playing=self._yt_status.playing,
+                video_id=self._yt_status.video_id,
+                position_ms=self._yt_status.position_ms,
+                duration_ms=self._yt_status.duration_ms,
+                volume_percent=self._yt_status.volume_percent,
+                ended=self._yt_status.ended,
+                error=self._yt_status.error,
+                last_heartbeat=self._yt_status.last_heartbeat,
+            )
+
+    def consume_youtube_ended(self) -> bool:
+        with self._lock:
+            if self._yt_status.ended:
+                self._yt_status.ended = False
+                return True
+            return False
 
     def set_token_getter(self, token_getter: Callable[[], str] | None) -> None:
         with self._lock:
@@ -727,6 +951,71 @@ class WebPlayerServer:
                         pass
                     return
 
+                if self.path.startswith("/api/local/file"):
+                    parsed_req = urllib.parse.urlparse(self.path)
+                    if parsed_req.path != "/api/local/file":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    qs = urllib.parse.parse_qs(parsed_req.query)
+                    provided = (qs.get("nonce") or [self.headers.get("X-SpotDeck-Nonce") or ""])[0]
+                    if not secrets.compare_digest(provided, parent._nonce):
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    file_id = (qs.get("id") or [""])[0]
+                    with parent._lock:
+                        fpath = parent._local_files.get(file_id)
+                    if fpath is None or not fpath.is_file():
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    file_size = fpath.stat().st_size
+                    ctype = mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
+                    range_hdr = self.headers.get("Range")
+                    start = 0
+                    end = file_size - 1
+                    status_code = 200
+                    if range_hdr and range_hdr.startswith("bytes="):
+                        try:
+                            spec = range_hdr.removeprefix("bytes=").split(",")[0].strip()
+                            lo_s, hi_s = spec.split("-", 1)
+                            if lo_s:
+                                start = max(0, int(lo_s))
+                            if hi_s:
+                                end = min(file_size - 1, int(hi_s))
+                            if start <= end < file_size:
+                                status_code = 206
+                            else:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{file_size}")
+                                self.end_headers()
+                                return
+                        except ValueError:
+                            start, end, status_code = 0, file_size - 1, 200
+                    length = max(0, end - start + 1)
+                    self.send_response(status_code)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(length))
+                    if status_code == 206:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.end_headers()
+                    try:
+                        with fpath.open("rb") as fh:
+                            fh.seek(start)
+                            remaining = length
+                            while remaining > 0:
+                                chunk = fh.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
                 if self.path == "/api/commands":
                     if not self._check_nonce():
                         return
@@ -746,7 +1035,7 @@ class WebPlayerServer:
             def do_POST(self) -> None:  # noqa: N802
                 if not self._check_local():
                     return
-                if self.path not in ("/api/status", "/api/audio/status"):
+                if self.path not in ("/api/status", "/api/audio/status", "/api/yt/status"):
                     self.send_response(404)
                     self.end_headers()
                     return
@@ -759,6 +1048,33 @@ class WebPlayerServer:
                 except ValueError:
                     self.send_response(400)
                     self.end_headers()
+                    return
+
+                if self.path == "/api/yt/status":
+                    with parent._lock:
+                        parent._yt_status.ready = bool(data.get("ready", True))
+                        if "playing" in data:
+                            parent._yt_status.playing = bool(data.get("playing", False))
+                        if "video_id" in data:
+                            parent._yt_status.video_id = str(data.get("video_id") or "")
+                        if "position_ms" in data and isinstance(data["position_ms"], (int, float)):
+                            parent._yt_status.position_ms = max(0, int(data["position_ms"]))
+                        if "duration_ms" in data and isinstance(data["duration_ms"], (int, float)):
+                            parent._yt_status.duration_ms = max(0, int(data["duration_ms"]))
+                        raw_yt_vol = data.get("volume_percent")
+                        if isinstance(raw_yt_vol, (int, float)) and not isinstance(raw_yt_vol, bool):
+                            parent._yt_status.volume_percent = max(0, min(100, int(round(raw_yt_vol))))
+                        if "ended" in data:
+                            parent._yt_status.ended = bool(data["ended"])
+                        if "error" in data:
+                            parent._yt_status.error = str(data.get("error") or "")
+                        parent._yt_status.last_heartbeat = time.time()
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
 
                 if self.path == "/api/audio/status":
@@ -912,4 +1228,6 @@ class WebPlayerServer:
             self._status.playback = None
             self._status.next_tracks = []
             self._audio_status = DirectAudioStatus()
+            self._yt_status = YouTubeWebStatus()
+            self._local_files.clear()
         return "Stopped SpotDeck Web Speaker."

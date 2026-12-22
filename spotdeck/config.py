@@ -9,7 +9,16 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
-SUPPORTED_PROVIDERS = ("spotify", "audius")
+SUPPORTED_PROVIDERS = (
+    "spotify",
+    "audius",
+    "radio",
+    "local",
+    "youtube",
+    "archive",
+    "subsonic",
+    "jellyfin",
+)
 
 
 def get_config_dir() -> Path:
@@ -79,6 +88,50 @@ class AudiusConfig:
 
 
 @dataclass
+class RadioConfig:
+    audio_backend: str = "web_speaker"
+    mpv_binary: str = "mpv"
+
+
+@dataclass
+class LocalMusicConfig:
+    music_dirs: list[str] = field(default_factory=lambda: ["~/Music"])
+    audio_backend: str = "web_speaker"
+    mpv_binary: str = "mpv"
+
+
+@dataclass
+class YouTubeConfig:
+    api_key: str = ""
+    channel_id: str = ""
+    playlist_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ArchiveConfig:
+    audio_backend: str = "web_speaker"
+    mpv_binary: str = "mpv"
+
+
+@dataclass
+class SubsonicConfig:
+    server_url: str = ""
+    username: str = ""
+    password: str = ""
+    audio_backend: str = "web_speaker"
+    mpv_binary: str = "mpv"
+
+
+@dataclass
+class JellyfinConfig:
+    server_url: str = ""
+    api_key: str = ""
+    user_id: str = ""
+    audio_backend: str = "web_speaker"
+    mpv_binary: str = "mpv"
+
+
+@dataclass
 class AppConfig:
     active_provider: str = "spotify"
     client_id: str = ""
@@ -94,6 +147,12 @@ class AppConfig:
     librespot: LibrespotConfig = field(default_factory=LibrespotConfig)
     vibe: VibeConfig = field(default_factory=VibeConfig)
     audius: AudiusConfig = field(default_factory=AudiusConfig)
+    radio: RadioConfig = field(default_factory=RadioConfig)
+    local: LocalMusicConfig = field(default_factory=LocalMusicConfig)
+    youtube: YouTubeConfig = field(default_factory=YouTubeConfig)
+    archive: ArchiveConfig = field(default_factory=ArchiveConfig)
+    subsonic: SubsonicConfig = field(default_factory=SubsonicConfig)
+    jellyfin: JellyfinConfig = field(default_factory=JellyfinConfig)
 
     @property
     def config_path(self) -> Path:
@@ -106,6 +165,9 @@ class AppConfig:
     @property
     def audius_library_path(self) -> Path:
         return get_data_dir() / "audius_library.json"
+
+    def provider_library_path(self, provider_id: str) -> Path:
+        return get_data_dir() / f"{provider_id}_library.json"
 
     @property
     def db_path(self) -> Path:
@@ -133,6 +195,9 @@ def _fmt_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, list):
+        inner = ", ".join(_fmt_value(v) for v in value)
+        return f"[{inner}]"
     return f'"{_toml_escape(str(value))}"'
 
 
@@ -192,6 +257,38 @@ def render_config_toml(cfg: AppConfig) -> str:
             f'handle = {_fmt_value(cfg.audius.handle)}',
             f'audio_backend = {_fmt_value(cfg.audius.audio_backend)}',
             f'mpv_binary = {_fmt_value(cfg.audius.mpv_binary)}',
+            "",
+            "[radio]",
+            f'audio_backend = {_fmt_value(cfg.radio.audio_backend)}',
+            f'mpv_binary = {_fmt_value(cfg.radio.mpv_binary)}',
+            "",
+            "[local]",
+            f'music_dirs = {_fmt_value(cfg.local.music_dirs)}',
+            f'audio_backend = {_fmt_value(cfg.local.audio_backend)}',
+            f'mpv_binary = {_fmt_value(cfg.local.mpv_binary)}',
+            "",
+            "[youtube]",
+            f'api_key = {_fmt_value(cfg.youtube.api_key)}',
+            f'channel_id = {_fmt_value(cfg.youtube.channel_id)}',
+            f'playlist_ids = {_fmt_value(cfg.youtube.playlist_ids)}',
+            "",
+            "[archive]",
+            f'audio_backend = {_fmt_value(cfg.archive.audio_backend)}',
+            f'mpv_binary = {_fmt_value(cfg.archive.mpv_binary)}',
+            "",
+            "[subsonic]",
+            f'server_url = {_fmt_value(cfg.subsonic.server_url)}',
+            f'username = {_fmt_value(cfg.subsonic.username)}',
+            f'password = {_fmt_value(cfg.subsonic.password)}',
+            f'audio_backend = {_fmt_value(cfg.subsonic.audio_backend)}',
+            f'mpv_binary = {_fmt_value(cfg.subsonic.mpv_binary)}',
+            "",
+            "[jellyfin]",
+            f'server_url = {_fmt_value(cfg.jellyfin.server_url)}',
+            f'api_key = {_fmt_value(cfg.jellyfin.api_key)}',
+            f'user_id = {_fmt_value(cfg.jellyfin.user_id)}',
+            f'audio_backend = {_fmt_value(cfg.jellyfin.audio_backend)}',
+            f'mpv_binary = {_fmt_value(cfg.jellyfin.mpv_binary)}',
             "",
         ]
     )
@@ -297,6 +394,60 @@ def load_config(path: Path | None = None) -> AppConfig:
                 cfg.audius.audio_backend = backend
             cfg.audius.mpv_binary = str(au_raw.get("mpv_binary", cfg.audius.mpv_binary))
 
+        radio_raw = raw.get("radio", {})
+        if isinstance(radio_raw, dict):
+            backend = str(radio_raw.get("audio_backend", cfg.radio.audio_backend)).strip().lower()
+            if backend in ("web_speaker", "mpv"):
+                cfg.radio.audio_backend = backend
+            cfg.radio.mpv_binary = str(radio_raw.get("mpv_binary", cfg.radio.mpv_binary))
+
+        local_raw = raw.get("local", {})
+        if isinstance(local_raw, dict):
+            dirs = local_raw.get("music_dirs")
+            if isinstance(dirs, list):
+                cleaned_dirs = [str(d).strip() for d in dirs if str(d).strip()]
+                if cleaned_dirs:
+                    cfg.local.music_dirs = cleaned_dirs
+            backend = str(local_raw.get("audio_backend", cfg.local.audio_backend)).strip().lower()
+            if backend in ("web_speaker", "mpv"):
+                cfg.local.audio_backend = backend
+            cfg.local.mpv_binary = str(local_raw.get("mpv_binary", cfg.local.mpv_binary))
+
+        yt_raw = raw.get("youtube", {})
+        if isinstance(yt_raw, dict):
+            cfg.youtube.api_key = str(yt_raw.get("api_key", cfg.youtube.api_key))
+            cfg.youtube.channel_id = str(yt_raw.get("channel_id", cfg.youtube.channel_id))
+            pids = yt_raw.get("playlist_ids")
+            if isinstance(pids, list):
+                cfg.youtube.playlist_ids = [str(p).strip() for p in pids if str(p).strip()]
+
+        arch_p_raw = raw.get("archive", {})
+        if isinstance(arch_p_raw, dict):
+            backend = str(arch_p_raw.get("audio_backend", cfg.archive.audio_backend)).strip().lower()
+            if backend in ("web_speaker", "mpv"):
+                cfg.archive.audio_backend = backend
+            cfg.archive.mpv_binary = str(arch_p_raw.get("mpv_binary", cfg.archive.mpv_binary))
+
+        sub_raw = raw.get("subsonic", {})
+        if isinstance(sub_raw, dict):
+            cfg.subsonic.server_url = str(sub_raw.get("server_url", cfg.subsonic.server_url)).rstrip("/")
+            cfg.subsonic.username = str(sub_raw.get("username", cfg.subsonic.username))
+            cfg.subsonic.password = str(sub_raw.get("password", cfg.subsonic.password))
+            backend = str(sub_raw.get("audio_backend", cfg.subsonic.audio_backend)).strip().lower()
+            if backend in ("web_speaker", "mpv"):
+                cfg.subsonic.audio_backend = backend
+            cfg.subsonic.mpv_binary = str(sub_raw.get("mpv_binary", cfg.subsonic.mpv_binary))
+
+        jf_raw = raw.get("jellyfin", {})
+        if isinstance(jf_raw, dict):
+            cfg.jellyfin.server_url = str(jf_raw.get("server_url", cfg.jellyfin.server_url)).rstrip("/")
+            cfg.jellyfin.api_key = str(jf_raw.get("api_key", cfg.jellyfin.api_key))
+            cfg.jellyfin.user_id = str(jf_raw.get("user_id", cfg.jellyfin.user_id))
+            backend = str(jf_raw.get("audio_backend", cfg.jellyfin.audio_backend)).strip().lower()
+            if backend in ("web_speaker", "mpv"):
+                cfg.jellyfin.audio_backend = backend
+            cfg.jellyfin.mpv_binary = str(jf_raw.get("mpv_binary", cfg.jellyfin.mpv_binary))
+
     # Environment variable overrides for convenience
     env_client_id = os.environ.get("SPOTDECK_CLIENT_ID") or os.environ.get(
         "SPOTIFY_CLIENT_ID"
@@ -316,6 +467,30 @@ def load_config(path: Path | None = None) -> AppConfig:
     if env_au_handle:
         cfg.audius.handle = env_au_handle.strip().lstrip("@")
 
+    env_local_dir = os.environ.get("SPOTDECK_LOCAL_MUSIC_DIR")
+    if env_local_dir:
+        cfg.local.music_dirs = [d.strip() for d in env_local_dir.split(":") if d.strip()]
+
+    env_yt_key = os.environ.get("SPOTDECK_YOUTUBE_API_KEY") or os.environ.get(
+        "YOUTUBE_API_KEY"
+    )
+    if env_yt_key:
+        cfg.youtube.api_key = env_yt_key.strip()
+
+    if os.environ.get("SPOTDECK_SUBSONIC_URL"):
+        cfg.subsonic.server_url = os.environ["SPOTDECK_SUBSONIC_URL"].strip().rstrip("/")
+    if os.environ.get("SPOTDECK_SUBSONIC_USER"):
+        cfg.subsonic.username = os.environ["SPOTDECK_SUBSONIC_USER"].strip()
+    if os.environ.get("SPOTDECK_SUBSONIC_PASSWORD"):
+        cfg.subsonic.password = os.environ["SPOTDECK_SUBSONIC_PASSWORD"].strip()
+
+    if os.environ.get("SPOTDECK_JELLYFIN_URL"):
+        cfg.jellyfin.server_url = os.environ["SPOTDECK_JELLYFIN_URL"].strip().rstrip("/")
+    if os.environ.get("SPOTDECK_JELLYFIN_API_KEY"):
+        cfg.jellyfin.api_key = os.environ["SPOTDECK_JELLYFIN_API_KEY"].strip()
+    if os.environ.get("SPOTDECK_JELLYFIN_USER_ID"):
+        cfg.jellyfin.user_id = os.environ["SPOTDECK_JELLYFIN_USER_ID"].strip()
+
     return cfg
 
 
@@ -323,7 +498,13 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
     config_path = path or cfg.config_path
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(render_config_toml(cfg), encoding="utf-8")
-    if cfg.audius.api_key:
+    has_secrets = bool(
+        cfg.audius.api_key
+        or cfg.youtube.api_key
+        or cfg.subsonic.password
+        or cfg.jellyfin.api_key
+    )
+    if has_secrets:
         try:
             os.chmod(config_path, 0o600)
         except OSError:

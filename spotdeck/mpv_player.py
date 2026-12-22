@@ -1,4 +1,4 @@
-"""Optional local mpv audio player controller (JSON IPC socket) for Audius / direct audio streaming."""
+"""Cross-platform local mpv audio player controller (Unix socket + Windows Named Pipe IPC)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,17 +28,31 @@ class MpvStatus:
     error: str = ""
 
 
+def _install_hint(binary: str) -> str:
+    if sys.platform == "win32":
+        return f"`{binary}` is not installed. Install via `winget install mpv` or switch audio output to Web Speaker."
+    if sys.platform == "darwin":
+        return f"`{binary}` is not installed. Install via `brew install mpv` or switch audio output to Web Speaker."
+    return f"`{binary}` is not installed. Install via `sudo apt install mpv` or switch audio output to Web Speaker."
+
+
 class MpvPlayer:
-    """Zero-dependency mpv controller using mpv's Unix JSON IPC socket."""
+    """Zero-dependency mpv controller using Unix JSON IPC (Linux/WSL2/macOS) or Named Pipe (Windows)."""
 
     def __init__(self, binary: str = "mpv") -> None:
         self.binary = binary
         self._proc: subprocess.Popen[bytes] | None = None
+        self._is_windows = os.name == "nt"
         self._ipc_path = Path(tempfile.gettempdir()) / f"spotdeck-mpv-{os.getpid()}.sock"
+        self._pipe_name = rf"\\.\pipe\spotdeck-mpv-{os.getpid()}"
         self._lock = threading.Lock()
         self._volume_percent: int = 80
         self._last_url: str = ""
         self._has_loaded: bool = False
+
+    @property
+    def ipc_target(self) -> str:
+        return self._pipe_name if self._is_windows else str(self._ipc_path)
 
     def binary_path(self) -> str | None:
         return shutil.which(self.binary)
@@ -50,16 +65,38 @@ class MpvPlayer:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def _build_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        # Ensure WSLg PulseAudio socket is discovered even in minimal shell sessions
+        if (
+            not self._is_windows
+            and env.get("WSL_DISTRO_NAME")
+            and not env.get("PULSE_SERVER")
+            and Path("/mnt/wslg/PulseServer").exists()
+        ):
+            env["PULSE_SERVER"] = "unix:/mnt/wslg/PulseServer"
+        return env
+
+    def _ipc_ready(self) -> bool:
+        if self._is_windows:
+            try:
+                with open(self._pipe_name, "r+b", buffering=0):
+                    return True
+            except OSError:
+                return False
+        return self._ipc_path.exists()
+
     def _ensure_process(self) -> bool:
         if self.is_running:
             return True
         bin_path = self.binary_path()
         if not bin_path:
             return False
-        try:
-            self._ipc_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if not self._is_windows:
+            try:
+                self._ipc_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._proc = subprocess.Popen(
             [
                 bin_path,
@@ -68,47 +105,57 @@ class MpvPlayer:
                 "--idle=yes",
                 "--force-window=no",
                 f"--volume={self._volume_percent}",
-                f"--input-ipc-server={self._ipc_path}",
+                f"--input-ipc-server={self.ipc_target}",
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=self._build_env(),
         )
-        # Wait briefly for IPC socket creation
         deadline = time.time() + 2.5
         while time.time() < deadline:
-            if self._ipc_path.exists():
+            if self._ipc_ready():
                 return True
             if self._proc.poll() is not None:
                 return False
             time.sleep(0.05)
-        return self._ipc_path.exists()
+        return self._ipc_ready()
+
+    def _send_ipc_payload(self, payload: bytes) -> bytes:
+        if self._is_windows:
+            with open(self._pipe_name, "r+b", buffering=0) as pipe:
+                pipe.write(payload)
+                pipe.flush()
+                return pipe.readline()
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None or not self._ipc_path.exists():
+            return b""
+        with socket.socket(af_unix, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.6)
+            sock.connect(str(self._ipc_path))
+            sock.sendall(payload)
+            data = b""
+            while b"\n" not in data:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            return data
 
     def _ipc_command(self, *args: Any) -> Any:
-        if not self.is_running or not self._ipc_path.exists():
+        if not self.is_running:
             return None
         payload = json.dumps({"command": list(args)}).encode("utf-8") + b"\n"
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(0.6)
-                sock.connect(str(self._ipc_path))
-                sock.sendall(payload)
-                data = b""
-                while b"\n" not in data:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
-            line = data.split(b"\n", 1)[0].decode("utf-8", errors="ignore").strip()
+            raw = self._send_ipc_payload(payload)
+            line = raw.split(b"\n", 1)[0].decode("utf-8", errors="ignore").strip()
             if not line:
                 return None
             parsed = json.loads(line)
             if parsed.get("error") == "success":
                 return parsed.get("data")
             return None
-        except OSError:
-            return None
-        except ValueError:
+        except (OSError, ValueError):
             return None
 
     def play_url(self, url: str, *, volume_percent: int | None = None) -> tuple[bool, str]:
@@ -116,11 +163,7 @@ class MpvPlayer:
             if volume_percent is not None:
                 self._volume_percent = max(0, min(100, int(volume_percent)))
             if not self._ensure_process():
-                return (
-                    False,
-                    f"`{self.binary}` is not installed. Install mpv (`sudo apt install mpv`) "
-                    "or switch audio output to Web Speaker.",
-                )
+                return False, _install_hint(self.binary)
             self._last_url = url
             self._has_loaded = True
             self._ipc_command("set_property", "volume", self._volume_percent)
@@ -199,7 +242,8 @@ class MpvPlayer:
                         proc.kill()
                     except Exception:
                         pass
-            try:
-                self._ipc_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if not self._is_windows:
+                try:
+                    self._ipc_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
