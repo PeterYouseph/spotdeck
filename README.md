@@ -3,7 +3,7 @@
 [![CI](https://github.com/PeterYouseph/spotdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/PeterYouseph/spotdeck/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1DB954.svg)](LICENSE)
 
-Zero-infrastructure **Terminal Music Cockpit** for **Linux, WSL2, macOS, and Windows** — built for **Spotify Premium** (2026 Web API compliant) and **Audius** (free open REST API, zero login required), with a modular multi-provider architecture.
+Zero-infrastructure **Terminal Music Cockpit** for **Linux, WSL2, macOS, and Windows** — supporting **8 music services** (**Spotify**, **Audius**, **Radio Browser**, **Local Music**, **Internet Archive**, **YouTube**, **Subsonic/Navidrome**, and **Jellyfin**) with adaptive per-service UX and unified multi-provider SQLite Wrapped analytics.
 
 <p align="center">
   <img src="docs/screenshots/spotdeck-demo.gif" alt="SpotDeck Terminal UI Demo" width="900" />
@@ -31,13 +31,14 @@ SpotDeck is written in pure Python (`>=3.11`) with zero OS-locked dependencies. 
 | ![Own Your Wrapped](docs/screenshots/03-wrapped.png) | ![Flow State and Tools](docs/screenshots/04-flow-and-tools.png) |
 
 ## Features
-- **Multi-Service Terminal Music Cockpit (`spotdeck`)**: Switch live between **Spotify** and **Audius** anytime with **`m`** or the **Music Service** dropdown (or launch with `--provider spotify|audius`).
-  - **Spotify Premium**: Full 2026 Web API support (`/me/library`, `/playlists/{id}/items`), Remote Control, and zero-quota Official-DRM Web Speaker with instant SSE command delivery.
-  - **Audius (Free Open API)**: Stream trending tracks, search indie/electronic/remixes, browse public `@handle` playlists/favorites, and save local likes & custom playlists with **zero login or subscription**.
+- **8 Music Services & Live Adaptive UX (`m` or Music Service dropdown)**:
+  - **Free / Zero-Login (ready out of the box):** **Audius** (indie/electronic/remixes), **Radio Browser** (40,000+ live internet radio stations worldwide), **Local Music Folder** (`~/Music` MP3/FLAC/OGG/M4A/WAV), and **Internet Archive** (`archive.org` live concerts, DJ sets & netlabels).
+  - **Connected / Self-Hosted:** **Spotify Premium** (2026 Web API + Official-DRM Web Speaker), **YouTube** (Data API v3 + Official IFrame Player in Web Speaker), **Subsonic / OpenSubsonic / Navidrome**, and **Jellyfin**.
+  - **Adaptive Per-Service UI:** Status badge colors, search placeholders, playlists titles, action labels (*Album / Artist / Tag / Channel / Tracks*), and live-stream controls (`● LIVE` indicator, disabled Seek/Shuffle/Repeat/Lyrics on live radio) automatically adjust to the active service.
 - **Rich Cockpit Visuals & Controls**: Truecolor album art with **4 animated visual modes (`v`)** (*Album Art*, *Animated Vinyl*, *Full Visualizer*, and *Animated GIF Canvas* from `~/.local/share/spotdeck/canvases/`), playback controls, seek (`[`/`]`), shuffle (`s`), repeat (`l`), fullscreen karaoke (`k`), synced lyrics via free [LRCLIB](https://lrclib.net), and a scrollable Up Next queue (up to 20 tracks).
 - **Go to Radio & Track Actions**: Start Song/Playlist Radio (`g` / `spotdeck radio`, with automatic DIY Seed Radio fallback), Like/Unlike (`h` / `♥`), browse Liked Songs, Go to Album/Artist (`o`), Add to Playlist, Copy Share Link (`c`), and bookmark lyric quotes (`b`).
 - **DIY Mood/Vibe Auto-Queue DJ (`spotdeck vibe`)**: Zero-cost replacement for Spotify's removed `/recommendations` using MusicBrainz tags, optional Last.fm or local Ollama, and built-in mood seeds.
-- **24/7 Local Listening Tracker ("Own Your Wrapped")**: Logs every play & skip across services into local SQLite (`~/.local/share/spotdeck/history.db`) from the TUI or a `systemd --user` background daemon (`spotdeck daemon --install-service`), with terminal stats and shareable **HTML Wrapped export** (`spotdeck stats --export wrapped.html`).
+- **24/7 Multi-Provider Listening Tracker ("Own Your Wrapped")**: Logs every play & skip across all services into local SQLite (`~/.local/share/spotdeck/history.db`) with canonical cross-service track linking, per-service Wrapped filtering (`spotdeck stats --provider <service>` & Tab 3 dropdown), service breakdown, and shareable **HTML Wrapped export**.
 - **Toggleable Flow State Auto-DJ**: Optional Pomodoro timer (`f`) that auto-switches your playlist/volume between Focus and Break phases, plus CLI/Git hooks (`spotdeck hook build-pass`, `spotdeck hook install-git`).
 - **Playlist Archiver & Power-Tools**: Deduplicated weekly snapshots (`spotdeck archive`) plus in-place `dedupe`, `sort`, and `merge` (`spotdeck playlist`).
 - **Flexible Audio Outputs & Themes**: Switch between **Remote Control**, the embedded **Web Speaker** (`w`, supporting both Spotify DRM and Audius MP3 with instant SSE push), and optional local **`mpv`** (for Audius), plus 22+ color themes (`t`, persisted in `config.toml`).
@@ -63,12 +64,23 @@ spotdeck --demo
 
 ## Quick Start
 
-### 1. Try Immediately (Offline Demo or Free Audius Streaming)
+### 1. Try Immediately (Offline Demo or Free Zero-Login Services)
 ```bash
-spotdeck --demo                  # Full offline demo (press 'm' to switch Spotify ↔ Audius)
-spotdeck --provider audius       # Stream live from Audius immediately (no account needed!)
+spotdeck --demo                  # Offline demo with all 8 services (press 'm' to cycle!)
+spotdeck --provider audius       # Stream free indie/electronic from Audius
+spotdeck --provider radio        # Tune into 40,000+ live Radio Browser stations
+spotdeck --provider local        # Play MP3/FLAC/OGG/WAV files from ~/Music
+spotdeck --provider archive      # Stream concerts & netlabels from archive.org
 ```
-*(Optional: link a public Audius `@handle` to load your public playlists & favorites: `spotdeck auth audius --handle @yourhandle`)*
+Optional service setup commands:
+```bash
+spotdeck auth                    # Spotify Premium (PKCE OAuth)
+spotdeck auth audius             # Optional Audius public @handle / free API key
+spotdeck auth local              # Configure custom local music folder(s)
+spotdeck auth youtube            # Free YouTube Data API v3 key (Official IFrame audio)
+spotdeck auth subsonic           # Connect Subsonic / OpenSubsonic / Navidrome server
+spotdeck auth jellyfin           # Connect Jellyfin media server
+```
 
 ### 2. Connect Your Real Spotify Premium Account ($0, ~2 mins)
 1. Go to https://developer.spotify.com/dashboard and click **Create app**.

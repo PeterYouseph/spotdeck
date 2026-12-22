@@ -8,10 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Multi-Service Architecture & Audius Integration (Free Open API)**:
-  - Rebranded subtitle to **Terminal Music Cockpit** to reflect multi-service support.
-  - Added live **Music Service** switcher (`m` hotkey, Cockpit `#provider-select` dropdown, and `--provider {spotify,audius}` CLI flag) with `active_provider` persisted in `config.toml`.
-  - Added `AudiusClient` & `DemoAudiusClient` (`https://api.audius.co/v1`, zero login or API key required) supporting search, **Audius Trending Now**, trending discovery playlists, optional public `@handle` playlists & favorites (`spotdeck auth audius`), direct MP3 streaming via Web Speaker or optional local **`mpv`** (`MpvPlayer`), and locally persisted likes & custom playlists (`audius_library.json`).
+- **Multi-Service Architecture & 7 Additional Music Sources** (rebranded to **Terminal Music Cockpit**):
+  - **Free / Zero-Login Sources:** **Audius** (`api.audius.co/v1`), **Radio Browser** (40k+ live stations worldwide), **Local Music Folder** (`~/Music` MP3/FLAC/OGG/M4A/WAV with HTTP `Range` streaming), and **Internet Archive** (`archive.org` live concerts, DJ sets & netlabels).
+  - **Connected / Self-Hosted Sources:** **YouTube** (Data API v3 + Official IFrame Player in Web Speaker), **Subsonic / OpenSubsonic / Navidrome**, and **Jellyfin**, plus interactive `spotdeck auth <service>` setup commands.
+  - **Adaptive Per-Service UX/UI (`ProviderCapabilities`)**: Dynamic accent badges, service-aware search placeholders, playlists headers, context buttons (*Album / Artist / Tag / Channel / Tracks*), live-stream mode for Radio Browser (`● LIVE`, guarded Seek/Shuffle/Repeat/Lyrics), and shared `DirectAudioClientBase` supporting Web Speaker + optional local `mpv`.
+- **Multi-Provider SQLite Wrapped (`history.db`)**:
+  - Automatic idempotent `provider` column migration & backfill from `track_uri`, canonical cross-service track linking by normalized `(track_name, artist_name)`, per-service Wrapped filtering (`#stats-provider-select` & `spotdeck stats --provider`), `Service` column in Recently Logged Plays, and **Music Services Breakdown** in TUI, CLI, and HTML Wrapped exports.
 
 ### Fixed
 - **Spotify 2026 Like / Unlike (`403 Forbidden`)**: Migrated `check_saved_tracks`, `save_tracks`, and `remove_saved_tracks` from deprecated `/me/tracks` endpoints to the 2026 unified `/me/library` and `/me/library/contains` endpoints (with `404` fallback and accurate non-scope `403` error reporting).
