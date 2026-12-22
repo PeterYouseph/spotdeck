@@ -474,3 +474,123 @@ async def test_tui_responsive_breakpoints_resize_and_ansi_small_terminals(
         assert not app.screen.has_class("-ultra-narrow")
         assert not app.screen.has_class("-short")
         assert app._art_size == (26, 10)
+
+
+@pytest.mark.asyncio
+async def test_web_speaker_local_state_preserves_full_queue_and_refreshes_on_track_change(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify Web Speaker 1-track next_tracks does NOT truncate the full Up Next queue."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr("spotdeck.webplayer.open_url_in_browser", lambda _u: True)
+
+    cfg = AppConfig(poll_interval_seconds=60.0)
+    db = HistoryDB(cfg.db_path)
+    client = DemoSpotifyClient()
+    queue_calls = {"n": 0}
+    orig_get_queue = client.get_queue
+
+    def spy_get_queue():
+        queue_calls["n"] += 1
+        return orig_get_queue()
+
+    monkeypatch.setattr(client, "get_queue", spy_get_queue)
+
+    app = SpotDeckApp(
+        client=client,
+        config=cfg,
+        db=db,
+        demo_mode=True,
+        start_web_speaker=True,
+        open_web_speaker_browser=False,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.2)
+        headers = {"X-SpotDeck-Nonce": app.web_player.session_nonce}
+
+        # Web Playback SDK pushes full playback state with ONLY 1 track in next_tracks
+        resp = httpx.post(
+            f"{app.web_player.url}api/status",
+            headers=headers,
+            json={
+                "ready": True,
+                "device_id": "web_sdk_dev",
+                "message": "Playing",
+                "current_track_id": "demo_1",
+                "current_track": {
+                    "id": "demo_1",
+                    "uri": "spotify:track:demo_1",
+                    "name": "Midnight Compile",
+                    "artists": ["Neon Synthwave"],
+                    "album": "WSL Nights",
+                    "duration_ms": 214_000,
+                },
+                "is_playing": True,
+                "position_ms": 25_000,
+                "next_tracks": [
+                    {
+                        "id": "demo_2",
+                        "uri": "spotify:track:demo_2",
+                        "name": "Lo-Fi Kernel Panic",
+                        "artists": ["Chill Daemon", "Bitcrusher"],
+                        "album": "Deep Work Vol. 2",
+                        "duration_ms": 192_000,
+                    }
+                ],
+            },
+            timeout=5.0,
+        )
+        assert resp.status_code == 200
+        app._tick_ui_clock()
+        await pilot.pause(0.1)
+
+        # Must preserve ALL upcoming tracks from /me/player/queue, not just the 1 SDK track!
+        queue_text = str(app.query_one("#queue-content", Static).render())
+        assert "Lo-Fi Kernel Panic" in queue_text
+        assert "Green Build Anthem" in queue_text
+        assert "Coffee Break Bossa" in queue_text
+
+        # When Web Speaker advances to demo_2, a debounced /me/player/queue refresh runs
+        before_q_calls = queue_calls["n"]
+        client._queue = [client._catalog[2], client._catalog[3], client._catalog[4]]
+        resp2 = httpx.post(
+            f"{app.web_player.url}api/status",
+            headers=headers,
+            json={
+                "ready": True,
+                "device_id": "web_sdk_dev",
+                "message": "Playing",
+                "current_track_id": "demo_2",
+                "current_track": {
+                    "id": "demo_2",
+                    "uri": "spotify:track:demo_2",
+                    "name": "Lo-Fi Kernel Panic",
+                    "artists": ["Chill Daemon", "Bitcrusher"],
+                    "album": "Deep Work Vol. 2",
+                    "duration_ms": 192_000,
+                },
+                "is_playing": True,
+                "position_ms": 1_000,
+                "next_tracks": [
+                    {
+                        "id": "demo_3",
+                        "uri": "spotify:track:demo_3",
+                        "name": "Green Build Anthem",
+                        "artists": ["CI/CD Collective"],
+                        "album": "Ship It",
+                        "duration_ms": 185_000,
+                    }
+                ],
+            },
+            timeout=5.0,
+        )
+        assert resp2.status_code == 200
+        app._tick_ui_clock()
+        await pilot.pause(1.0)
+
+        assert queue_calls["n"] > before_q_calls
+        queue_text_after = str(app.query_one("#queue-content", Static).render())
+        assert "Green Build Anthem" in queue_text_after
+        assert "Coffee Break Bossa" in queue_text_after
+        assert "Async Await Dreams" in queue_text_after

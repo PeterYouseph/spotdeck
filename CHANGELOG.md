@@ -5,6 +5,20 @@ All notable changes to **SpotDeck** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Multi-Service Architecture & Audius Integration (Free Open API)**:
+  - Rebranded subtitle to **Terminal Music Cockpit** to reflect multi-service support.
+  - Added live **Music Service** switcher (`m` hotkey, Cockpit `#provider-select` dropdown, and `--provider {spotify,audius}` CLI flag) with `active_provider` persisted in `config.toml`.
+  - Added `AudiusClient` & `DemoAudiusClient` (`https://api.audius.co/v1`, zero login or API key required) supporting search, **Audius Trending Now**, trending discovery playlists, optional public `@handle` playlists & favorites (`spotdeck auth audius`), direct MP3 streaming via Web Speaker or optional local **`mpv`** (`MpvPlayer`), and locally persisted likes & custom playlists (`audius_library.json`).
+
+### Fixed
+- **Spotify 2026 Like / Unlike (`403 Forbidden`)**: Migrated `check_saved_tracks`, `save_tracks`, and `remove_saved_tracks` from deprecated `/me/tracks` endpoints to the 2026 unified `/me/library` and `/me/library/contains` endpoints (with `404` fallback and accurate non-scope `403` error reporting).
+- **Up Next Queue Truncated to 1 Track**: Separated cached `/me/player/queue` lookahead (`_api_queue`) from Web Playback SDK's 1–2 track `next_tracks` buffer, added debounced queue refreshes on Web Speaker track changes & queue actions, wrapped `#queue-content` in `VerticalScroll` with single-line ellipsis truncation, and expanded display up to 20 tracks.
+- **Web Speaker Volume Snapping Back to `80%`**: Tracked actual Web Speaker volume across heartbeats via `player.getVolume()` and server-side command updates instead of hardcoding `volume_percent=80`.
+- **Slow Unpause After Pausing in Web Speaker**: Replaced `350ms` `setInterval` command polling (which Chrome/Edge aggressively throttles in paused background tabs) with instant Server-Sent Events (`GET /api/events`) push, added stale SDK session recovery (`transferHere()` when `getCurrentState()` is null), and added optimistic play/pause UI updates.
+
 ## [0.3.4] - 2026-12-20
 
 ### Improved

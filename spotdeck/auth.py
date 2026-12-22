@@ -200,12 +200,13 @@ class SpotifyAuthManager:
                 f"Failed to refresh Spotify token ({resp.status_code}): {resp.text}"
             )
         payload = resp.json()
+        existing_scope = self._token.scope if self._token else ""
         return TokenData(
             access_token=payload["access_token"],
             token_type=payload.get("token_type", "Bearer"),
             expires_at=time.time() + float(payload.get("expires_in", 3600)),
             refresh_token=payload.get("refresh_token") or refresh_token,
-            scope=payload.get("scope", ""),
+            scope=payload.get("scope") or existing_scope,
         )
 
     def exchange_code(self, code: str, code_verifier: str) -> TokenData:

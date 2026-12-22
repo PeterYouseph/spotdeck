@@ -110,3 +110,66 @@ def test_spotify_client_enforces_cooldown_without_rearming_long_retry_after(
         assert client.get_user_playlists() == []
         assert client.search_tracks("synth") == []
         assert network_calls["n"] == 3
+
+
+def test_spotify_client_uses_2026_me_library_endpoints_and_404_fallback(tmp_path: Path) -> None:
+    token_path = tmp_path / "token.json"
+    save_token(
+        TokenData(access_token="tok_test", token_type="Bearer", expires_at=9_999_999_999.0),
+        token_path,
+    )
+    auth = SpotifyAuthManager("cid", "http://127.0.0.1:8888/callback", token_path)
+    seen: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, str(request.url.query.decode("utf-8"))))
+        if request.method == "GET" and request.url.path == "/v1/me/library/contains":
+            uris = request.url.params.get("uris", "").split(",")
+            return httpx.Response(200, json=[u.endswith(":t1") for u in uris])
+        if request.method in ("PUT", "DELETE") and request.url.path == "/v1/me/library":
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    with SpotifyClient(auth) as client:
+        client._http = httpx.Client(
+            base_url="https://api.spotify.com/v1",
+            transport=httpx.MockTransport(handler),
+        )
+        assert client.check_saved_tracks(["t1", "spotify:track:t2"]) == [True, False]
+        client.save_tracks(["t1"])
+        client.remove_saved_tracks(["spotify:track:t1"])
+
+    assert seen == [
+        ("GET", "/v1/me/library/contains", "uris=spotify%3Atrack%3At1%2Cspotify%3Atrack%3At2"),
+        ("PUT", "/v1/me/library", "uris=spotify%3Atrack%3At1"),
+        ("DELETE", "/v1/me/library", "uris=spotify%3Atrack%3At1"),
+    ]
+
+    # Verify defensive 404 fallback to legacy /me/tracks
+    fallback_seen: list[tuple[str, str]] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        fallback_seen.append((request.method, request.url.path))
+        if request.url.path.startswith("/v1/me/library"):
+            return httpx.Response(404, json={"error": {"message": "Not found"}})
+        if request.method == "GET" and request.url.path == "/v1/me/tracks/contains":
+            return httpx.Response(200, json=[True])
+        return httpx.Response(200)
+
+    with SpotifyClient(auth) as client:
+        client._http = httpx.Client(
+            base_url="https://api.spotify.com/v1",
+            transport=httpx.MockTransport(fallback_handler),
+        )
+        assert client.check_saved_tracks(["t1"]) == [True]
+        client.save_tracks(["t1"])
+        client.remove_saved_tracks(["t1"])
+
+    assert fallback_seen == [
+        ("GET", "/v1/me/library/contains"),
+        ("GET", "/v1/me/tracks/contains"),
+        ("PUT", "/v1/me/library"),
+        ("PUT", "/v1/me/tracks"),
+        ("DELETE", "/v1/me/library"),
+        ("DELETE", "/v1/me/tracks"),
+    ]

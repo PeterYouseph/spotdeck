@@ -39,6 +39,7 @@ class Track:
     album_id: str = ""
     album_uri: str = ""
     artist_ids: list[str] = field(default_factory=list)
+    permalink_url: str = ""
 
     @property
     def artist_display(self) -> str:
@@ -46,6 +47,8 @@ class Track:
 
     @property
     def share_url(self) -> str:
+        if self.permalink_url:
+            return self.permalink_url
         return f"https://open.spotify.com/track/{self.id}" if self.id else ""
 
     @classmethod
@@ -179,7 +182,7 @@ def _rate_limit_bucket(path: str) -> str:
         return "player"
     if path.startswith("/me/playlists") or path.startswith("/playlists/"):
         return "playlists"
-    if path.startswith("/me/tracks"):
+    if path.startswith("/me/tracks") or path.startswith("/me/library"):
         return "library"
     if path.startswith("/search"):
         return "search"
@@ -515,24 +518,98 @@ class SpotifyClient:
         if len(uris) > 100:
             self.add_items_to_playlist(playlist_id, uris[100:])
 
+    @staticmethod
+    def _normalize_track_uris(track_ids: list[str]) -> list[str]:
+        uris: list[str] = []
+        for raw in track_ids:
+            clean = raw.strip()
+            if not clean:
+                continue
+            uris.append(clean if clean.startswith("spotify:") else f"spotify:track:{clean}")
+        return uris
+
+    @staticmethod
+    def _extract_track_ids(track_ids: list[str]) -> list[str]:
+        ids: list[str] = []
+        for raw in track_ids:
+            clean = raw.strip()
+            if not clean:
+                continue
+            ids.append(clean.rsplit(":", 1)[-1] if clean.startswith("spotify:") else clean)
+        return ids
+
     def check_saved_tracks(self, track_ids: list[str]) -> list[bool]:
-        clean = [tid for tid in track_ids if tid][:50]
-        if not clean:
+        """Check saved status via 2026 `GET /me/library/contains` (max 40 URIs/call)."""
+        uris = self._normalize_track_uris(track_ids)
+        if not uris:
             return []
-        data = self._request("GET", "/me/tracks/contains", params={"ids": ",".join(clean)})
-        if isinstance(data, list):
-            return [bool(v) for v in data]
-        return [False] * len(clean)
+        raw_ids = self._extract_track_ids(track_ids)
+        results: list[bool] = []
+        for idx in range(0, len(uris), 40):
+            uri_batch = uris[idx : idx + 40]
+            id_batch = raw_ids[idx : idx + 40]
+            try:
+                data = self._request(
+                    "GET",
+                    "/me/library/contains",
+                    params={"uris": ",".join(uri_batch)},
+                )
+            except SpotifyAPIError as exc:
+                if exc.status_code == 404:
+                    data = self._request(
+                        "GET",
+                        "/me/tracks/contains",
+                        params={"ids": ",".join(id_batch)},
+                    )
+                else:
+                    raise
+            if isinstance(data, list):
+                results.extend(bool(v) for v in data)
+            else:
+                results.extend([False] * len(uri_batch))
+        return results
 
     def save_tracks(self, track_ids: list[str]) -> None:
-        clean = [tid for tid in track_ids if tid][:50]
-        if clean:
-            self._request("PUT", "/me/tracks", json_body={"ids": clean})
+        """Save tracks via 2026 `PUT /me/library` (max 40 URIs/call)."""
+        uris = self._normalize_track_uris(track_ids)
+        if not uris:
+            return
+        raw_ids = self._extract_track_ids(track_ids)
+        for idx in range(0, len(uris), 40):
+            uri_batch = uris[idx : idx + 40]
+            id_batch = raw_ids[idx : idx + 40]
+            try:
+                self._request(
+                    "PUT",
+                    "/me/library",
+                    params={"uris": ",".join(uri_batch)},
+                )
+            except SpotifyAPIError as exc:
+                if exc.status_code == 404:
+                    self._request("PUT", "/me/tracks", json_body={"ids": id_batch})
+                else:
+                    raise
 
     def remove_saved_tracks(self, track_ids: list[str]) -> None:
-        clean = [tid for tid in track_ids if tid][:50]
-        if clean:
-            self._request("DELETE", "/me/tracks", json_body={"ids": clean})
+        """Remove tracks via 2026 `DELETE /me/library` (max 40 URIs/call)."""
+        uris = self._normalize_track_uris(track_ids)
+        if not uris:
+            return
+        raw_ids = self._extract_track_ids(track_ids)
+        for idx in range(0, len(uris), 40):
+            uri_batch = uris[idx : idx + 40]
+            id_batch = raw_ids[idx : idx + 40]
+            try:
+                self._request(
+                    "DELETE",
+                    "/me/library",
+                    params={"uris": ",".join(uri_batch)},
+                )
+            except SpotifyAPIError as exc:
+                if exc.status_code == 404:
+                    self._request("DELETE", "/me/tracks", json_body={"ids": id_batch})
+                else:
+                    raise
 
     def get_saved_tracks(self, limit: int = 30) -> list[Track]:
         safe_limit = max(1, min(50, int(limit)))

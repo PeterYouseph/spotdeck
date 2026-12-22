@@ -5,11 +5,11 @@ build-backend = "hatchling.build"
 [project]
 name = "spotdeck"
 version = "0.3.4"
-description = "Zero-infra Terminal Spotify Cockpit (Linux, WSL2, macOS, Windows) with synced lyrics, SQLite listening tracker, Flow State Auto-DJ, and Official-DRM Web Speaker."
+description = "Zero-infra Terminal Music Cockpit (Spotify, Audius & more) for Linux, WSL2, macOS, and Windows — synced lyrics, SQLite listening tracker, Flow State Auto-DJ, and Web Speaker."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "José Pedro Cândido" }]
-keywords = ["spotify", "tui", "textual", "linux", "wsl", "lyrics", "pomodoro", "sqlite"]
+keywords = ["music", "spotify", "audius", "tui", "textual", "linux", "wsl", "lyrics", "pomodoro", "sqlite"]
 requires-python = ">=3.11"
 dependencies = [
     "textual>=1.0.0",

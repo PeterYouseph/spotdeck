@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+SUPPORTED_PROVIDERS = ("spotify", "audius")
 
 
 def get_config_dir() -> Path:
@@ -69,7 +70,17 @@ class VibeConfig:
 
 
 @dataclass
+class AudiusConfig:
+    app_name: str = "SpotDeck"
+    api_key: str = ""
+    handle: str = ""
+    audio_backend: str = "web_speaker"  # "web_speaker" or "mpv"
+    mpv_binary: str = "mpv"
+
+
+@dataclass
 class AppConfig:
+    active_provider: str = "spotify"
     client_id: str = ""
     redirect_uri: str = DEFAULT_REDIRECT_URI
     theme: str = "spotdeck"
@@ -82,6 +93,7 @@ class AppConfig:
     archiver: ArchiverConfig = field(default_factory=ArchiverConfig)
     librespot: LibrespotConfig = field(default_factory=LibrespotConfig)
     vibe: VibeConfig = field(default_factory=VibeConfig)
+    audius: AudiusConfig = field(default_factory=AudiusConfig)
 
     @property
     def config_path(self) -> Path:
@@ -90,6 +102,10 @@ class AppConfig:
     @property
     def token_path(self) -> Path:
         return get_data_dir() / "token.json"
+
+    @property
+    def audius_library_path(self) -> Path:
+        return get_data_dir() / "audius_library.json"
 
     @property
     def db_path(self) -> Path:
@@ -123,6 +139,7 @@ def _fmt_value(value: Any) -> str:
 def render_config_toml(cfg: AppConfig) -> str:
     lines: list[str] = [
         "# SpotDeck configuration (zero-infra local setup)",
+        f'active_provider = {_fmt_value(cfg.active_provider)}',
         f'client_id = {_fmt_value(cfg.client_id)}',
         f'redirect_uri = {_fmt_value(cfg.redirect_uri)}',
         f'theme = {_fmt_value(cfg.theme)}',
@@ -169,6 +186,13 @@ def render_config_toml(cfg: AppConfig) -> str:
             f'ollama_url = {_fmt_value(cfg.vibe.ollama_url)}',
             f'ollama_model = {_fmt_value(cfg.vibe.ollama_model)}',
             "",
+            "[audius]",
+            f'app_name = {_fmt_value(cfg.audius.app_name)}',
+            f'api_key = {_fmt_value(cfg.audius.api_key)}',
+            f'handle = {_fmt_value(cfg.audius.handle)}',
+            f'audio_backend = {_fmt_value(cfg.audius.audio_backend)}',
+            f'mpv_binary = {_fmt_value(cfg.audius.mpv_binary)}',
+            "",
         ]
     )
     return "\n".join(lines)
@@ -179,6 +203,9 @@ def load_config(path: Path | None = None) -> AppConfig:
     config_path = path or cfg.config_path
     if config_path.exists():
         raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        provider_raw = str(raw.get("active_provider", cfg.active_provider)).strip().lower()
+        if provider_raw in SUPPORTED_PROVIDERS:
+            cfg.active_provider = provider_raw
         cfg.client_id = str(raw.get("client_id", cfg.client_id))
         cfg.redirect_uri = str(raw.get("redirect_uri", cfg.redirect_uri))
         cfg.theme = str(raw.get("theme", cfg.theme))
@@ -260,12 +287,34 @@ def load_config(path: Path | None = None) -> AppConfig:
                 vibe_raw.get("ollama_model", cfg.vibe.ollama_model)
             )
 
-    # Environment variable override for convenience
+        au_raw = raw.get("audius", {})
+        if isinstance(au_raw, dict):
+            cfg.audius.app_name = str(au_raw.get("app_name", cfg.audius.app_name))
+            cfg.audius.api_key = str(au_raw.get("api_key", cfg.audius.api_key))
+            cfg.audius.handle = str(au_raw.get("handle", cfg.audius.handle)).lstrip("@")
+            backend = str(au_raw.get("audio_backend", cfg.audius.audio_backend)).strip().lower()
+            if backend in ("web_speaker", "mpv"):
+                cfg.audius.audio_backend = backend
+            cfg.audius.mpv_binary = str(au_raw.get("mpv_binary", cfg.audius.mpv_binary))
+
+    # Environment variable overrides for convenience
     env_client_id = os.environ.get("SPOTDECK_CLIENT_ID") or os.environ.get(
         "SPOTIFY_CLIENT_ID"
     )
     if env_client_id:
         cfg.client_id = env_client_id.strip()
+
+    env_au_key = os.environ.get("SPOTDECK_AUDIUS_API_KEY") or os.environ.get(
+        "AUDIUS_API_KEY"
+    )
+    if env_au_key:
+        cfg.audius.api_key = env_au_key.strip()
+
+    env_au_handle = os.environ.get("SPOTDECK_AUDIUS_HANDLE") or os.environ.get(
+        "AUDIUS_HANDLE"
+    )
+    if env_au_handle:
+        cfg.audius.handle = env_au_handle.strip().lstrip("@")
 
     return cfg
 
@@ -274,4 +323,9 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
     config_path = path or cfg.config_path
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(render_config_toml(cfg), encoding="utf-8")
+    if cfg.audius.api_key:
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
     return config_path

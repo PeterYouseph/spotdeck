@@ -95,12 +95,74 @@ def test_webplayer_serves_sdk_enforces_nonce_and_accepts_heartbeat() -> None:
         # Local zero-quota command bridge enforces nonce and drains queued commands
         assert httpx.get(f"{srv.url}api/commands", timeout=5.0).status_code == 403
         assert srv.enqueue_command("next") is True
-        assert srv.enqueue_command("volume", 75) is True
+        assert srv.enqueue_command("volume", 5) is True
+        assert srv.status().volume_percent == 5
+        assert srv.status().playback is not None
+        assert srv.status().playback.device is not None
+        assert srv.status().playback.device.volume_percent == 5
+
+        # Subsequent track change without volume_percent must NOT snap back to 80%
+        hb2 = httpx.post(
+            f"{srv.url}api/status",
+            headers=headers,
+            json={
+                "ready": True,
+                "device_id": "web_dev_999",
+                "message": "Playing",
+                "current_track_id": "cur_2",
+                "current_track": {
+                    "id": "cur_2",
+                    "uri": "spotify:track:cur_2",
+                    "name": "Next Track",
+                    "artists": ["SDK Artist"],
+                    "album": "SDK Album",
+                    "duration_ms": 180_000,
+                },
+                "is_playing": True,
+                "position_ms": 0,
+            },
+            timeout=5.0,
+        )
+        assert hb2.status_code == 200
+        st2 = srv.status()
+        assert st2.volume_percent == 5
+        assert st2.playback is not None and st2.playback.device is not None
+        assert st2.playback.device.volume_percent == 5
+
+        # Explicit volume_percent reported from browser player.getVolume() updates state
+        hb3 = httpx.post(
+            f"{srv.url}api/status",
+            headers=headers,
+            json={
+                "ready": True,
+                "device_id": "web_dev_999",
+                "message": "Playing",
+                "current_track_id": "cur_2",
+                "current_track": {
+                    "id": "cur_2",
+                    "uri": "spotify:track:cur_2",
+                    "name": "Next Track",
+                    "artists": ["SDK Artist"],
+                    "album": "SDK Album",
+                    "duration_ms": 180_000,
+                },
+                "is_playing": True,
+                "position_ms": 5_000,
+                "volume_percent": 35,
+            },
+            timeout=5.0,
+        )
+        assert hb3.status_code == 200
+        st3 = srv.status()
+        assert st3.volume_percent == 35
+        assert st3.playback is not None and st3.playback.device is not None
+        assert st3.playback.device.volume_percent == 35
+
         cmd_resp = httpx.get(f"{srv.url}api/commands", headers=headers, timeout=5.0)
         assert cmd_resp.status_code == 200
         assert cmd_resp.json()["commands"] == [
             {"action": "next", "value": None},
-            {"action": "volume", "value": 75},
+            {"action": "volume", "value": 5},
         ]
         # Second poll is empty (drained)
         assert httpx.get(f"{srv.url}api/commands", headers=headers, timeout=5.0).json()["commands"] == []
@@ -122,5 +184,57 @@ def test_webplayer_start_is_idempotent_and_opens_browser_only_once(monkeypatch) 
         srv.start(open_browser=True)
         srv.start(open_browser=True)
         assert len(opened) == 1
+    finally:
+        srv.stop()
+
+
+def test_webplayer_sse_pushes_commands_immediately_without_polling() -> None:
+    import json
+    import threading
+    import time
+
+    srv = WebPlayerServer(token_getter=lambda: "tok", port=0, demo_mode=False)
+    srv.start(open_browser=False)
+    try:
+        headers = {"X-SpotDeck-Nonce": srv.session_nonce}
+        # Reject SSE without valid nonce
+        assert httpx.get(f"{srv.url}api/events", timeout=3.0).status_code == 403
+
+        # Mark speaker ready so enqueue_command succeeds
+        httpx.post(
+            f"{srv.url}api/status",
+            headers=headers,
+            json={"ready": True, "device_id": "dev_sse", "message": "Paused"},
+            timeout=3.0,
+        )
+
+        received: list[dict] = []
+        started = threading.Event()
+
+        def reader() -> None:
+            with httpx.stream(
+                "GET",
+                f"{srv.url}api/events?nonce={srv.session_nonce}",
+                timeout=5.0,
+            ) as resp:
+                assert resp.status_code == 200
+                started.set()
+                for line in resp.iter_lines():
+                    if line.startswith("data: "):
+                        received.append(json.loads(line.removeprefix("data: ")))
+                        return
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        assert started.wait(timeout=3.0)
+
+        t0 = time.monotonic()
+        assert srv.enqueue_command("resume") is True
+        t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+
+        assert received == [{"commands": [{"action": "resume", "value": None}]}]
+        # Must arrive nearly instantaneously (far faster than any background-throttled poll!)
+        assert elapsed < 0.5
     finally:
         srv.stop()

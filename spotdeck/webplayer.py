@@ -8,6 +8,7 @@ import os
 import secrets
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
@@ -63,18 +64,19 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>● SpotDeck Web Speaker</h1>
-    <p class="sub">Official Spotify DRM audio bridge for your Terminal Cockpit</p>
+    <p class="sub">Official Spotify DRM &amp; Audius direct audio bridge for your Terminal Cockpit</p>
     <div class="status">
-      <div id="status-line">Initializing Spotify Web Playback SDK…</div>
+      <div id="status-line">Initializing Web Speaker…</div>
       <div id="now-playing" class="now"></div>
     </div>
     <div class="row">
       <button id="btn-activate">Activate Audio &amp; Connect</button>
-      <button id="btn-transfer" class="secondary" disabled>Switch Playback Here</button>
+      <button id="btn-transfer" class="secondary" disabled>Switch Spotify Here</button>
     </div>
+    <audio id="direct-audio" preload="auto" crossorigin="anonymous" style="display:none"></audio>
     <p class="hint">
-      Keep this tab open (you can minimize it) while controlling playback, synced lyrics,
-      stats, and Flow State from <code>spotdeck</code> in your terminal.
+      Keep this tab open (you can minimize it) while controlling Spotify or Audius
+      playback, synced lyrics, stats, and Flow State from <code>spotdeck</code> in your terminal.
     </p>
   </div>
 
@@ -84,11 +86,17 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
     const nowEl = document.getElementById("now-playing");
     const btnActivate = document.getElementById("btn-activate");
     const btnTransfer = document.getElementById("btn-transfer");
+    const directAudio = document.getElementById("direct-audio");
 
     const SESSION_NONCE = "__SPOTDECK_NONCE__";
     let player = null;
     let deviceId = "";
     let demoMode = false;
+    let directTrackId = "";
+    let directTrackLabel = "";
+    let directVolumePercent = 80;
+    let directLastReportAt = 0;
+    let commandPollerStarted = false;
 
     async function fetchTokenInfo() {
       const resp = await fetch("/api/token", {
@@ -110,6 +118,173 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
           body: JSON.stringify({ ready, device_id: deviceId, message, ...extra }),
         });
       } catch (_) {}
+    }
+
+    async function reportAudioStatus(extra = {}) {
+      try {
+        const posMs = Number.isFinite(directAudio.currentTime) ? Math.round(directAudio.currentTime * 1000) : 0;
+        const durMs = Number.isFinite(directAudio.duration) ? Math.round(directAudio.duration * 1000) : 0;
+        await fetch("/api/audio/status", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-SpotDeck-Nonce": SESSION_NONCE,
+          },
+          body: JSON.stringify({
+            ready: true,
+            track_id: directTrackId,
+            playing: !directAudio.paused && !directAudio.ended,
+            position_ms: posMs,
+            duration_ms: durMs,
+            volume_percent: Math.round((directAudio.volume || 0) * 100),
+            ended: Boolean(directAudio.ended),
+            ...extra,
+          }),
+        });
+      } catch (_) {}
+    }
+
+    function stopDirectAudio() {
+      try {
+        directAudio.pause();
+        directAudio.removeAttribute("src");
+        directAudio.load();
+      } catch (_) {}
+    }
+
+    async function playDirectAudio(cmdVal) {
+      if (!cmdVal || !cmdVal.url) return;
+      if (player) {
+        try { await player.pause(); } catch (_) {}
+      }
+      stopDirectAudio();
+      directTrackId = cmdVal.track_id || "";
+      directTrackLabel = cmdVal.label || "Audius Track";
+      if (typeof cmdVal.volume_percent === "number") {
+        directVolumePercent = Math.max(0, Math.min(100, Math.round(cmdVal.volume_percent)));
+      }
+      directAudio.volume = directVolumePercent / 100;
+      directAudio.src = cmdVal.url;
+      directAudio.play().catch((err) => {
+        statusEl.textContent = "Click 'Activate Audio' to allow Audius playback (" + err.message + ")";
+        reportAudioStatus({ error: err.message });
+      });
+      statusEl.textContent = "Streaming Audius audio via Web Speaker";
+      nowEl.textContent = "▶ [Audius] " + directTrackLabel;
+      reportAudioStatus({ playing: true, position_ms: 0, ended: false });
+    }
+
+    directAudio.addEventListener("play", () => {
+      if (directTrackLabel) nowEl.textContent = "▶ [Audius] " + directTrackLabel;
+      reportAudioStatus({ playing: true, ended: false });
+    });
+    directAudio.addEventListener("pause", () => {
+      if (directTrackLabel && !directAudio.ended) nowEl.textContent = "⏸ [Audius] " + directTrackLabel;
+      reportAudioStatus({ playing: false });
+    });
+    directAudio.addEventListener("ended", () => {
+      reportAudioStatus({ playing: false, ended: true });
+    });
+    directAudio.addEventListener("error", () => {
+      const code = directAudio.error ? directAudio.error.code : "unknown";
+      reportAudioStatus({ playing: false, error: "Audio playback error (code " + code + ")" });
+    });
+    directAudio.addEventListener("timeupdate", () => {
+      const now = Date.now();
+      if (now - directLastReportAt >= 900) {
+        directLastReportAt = now;
+        reportAudioStatus();
+      }
+    });
+
+    async function handleLocalCommand(cmd) {
+      if (cmd.action === "audio_play") {
+        await playDirectAudio(cmd.value);
+      } else if (cmd.action === "audio_pause") {
+        directAudio.pause();
+        reportAudioStatus({ playing: false });
+      } else if (cmd.action === "audio_resume") {
+        await directAudio.play().catch(() => {});
+        reportAudioStatus({ playing: !directAudio.paused });
+      } else if (cmd.action === "audio_toggle_play") {
+        if (directAudio.paused) await directAudio.play().catch(() => {});
+        else directAudio.pause();
+        reportAudioStatus({ playing: !directAudio.paused });
+      } else if (cmd.action === "audio_seek") {
+        const secs = Math.max(0, (Number(cmd.value) || 0) / 1000);
+        if (Number.isFinite(directAudio.duration)) {
+          directAudio.currentTime = Math.min(directAudio.duration, secs);
+        } else {
+          directAudio.currentTime = secs;
+        }
+        reportAudioStatus();
+      } else if (cmd.action === "audio_volume") {
+        directVolumePercent = Math.max(0, Math.min(100, Math.round(Number(cmd.value) || 0)));
+        directAudio.volume = directVolumePercent / 100;
+        reportAudioStatus({ volume_percent: directVolumePercent });
+      } else if (cmd.action === "audio_stop") {
+        stopDirectAudio();
+        reportAudioStatus({ playing: false, ended: false });
+      } else if (player && !demoMode) {
+        if (cmd.action === "toggle_play" || cmd.action === "resume") {
+          const st = await player.getCurrentState().catch(() => null);
+          if (!st) {
+            await transferHere();
+          } else if (cmd.action === "resume") {
+            await player.resume();
+          } else {
+            await player.togglePlay();
+          }
+        }
+        else if (cmd.action === "pause") await player.pause();
+        else if (cmd.action === "next") await player.nextTrack();
+        else if (cmd.action === "previous") await player.previousTrack();
+        else if (cmd.action === "seek") await player.seek(Number(cmd.value) || 0);
+        else if (cmd.action === "volume") {
+          const pct = Math.max(0, Math.min(100, Math.round(Number(cmd.value) || 0)));
+          currentVolumePercent = pct;
+          await player.setVolume(pct / 100);
+        }
+      }
+    }
+
+    let commandEventSource = null;
+
+    async function pollCommandsOnce() {
+      try {
+        const resp = await fetch("/api/commands", {
+          cache: "no-store",
+          headers: { "X-SpotDeck-Nonce": SESSION_NONCE },
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        for (const cmd of data.commands || []) {
+          await handleLocalCommand(cmd);
+        }
+      } catch (_) {}
+    }
+
+    function startCommandPoller() {
+      if (commandPollerStarted) return;
+      commandPollerStarted = true;
+      // Primary: Server-Sent Events push wakes minimized/paused tabs immediately (immune to setInterval throttling!)
+      if (typeof EventSource === "function") {
+        commandEventSource = new EventSource("/api/events?nonce=" + encodeURIComponent(SESSION_NONCE));
+        commandEventSource.onmessage = async (ev) => {
+          try {
+            const data = JSON.parse(ev.data);
+            for (const cmd of data.commands || []) {
+              await handleLocalCommand(cmd);
+            }
+          } catch (_) {}
+        };
+      }
+      // Fallback poll only when SSE isn't open
+      setInterval(() => {
+        if (!commandEventSource || commandEventSource.readyState !== 1) {
+          pollCommandsOnce();
+        }
+      }, 2000);
     }
 
     async function transferHere() {
@@ -135,13 +310,22 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
       }
     }
 
+    let currentVolumePercent = 80;
+
     async function initPlayer() {
+      startCommandPoller();
+      reportAudioStatus({ ready: true });
+
       const info = await fetchTokenInfo();
       demoMode = Boolean(info.demo);
       if (demoMode) {
-        statusEl.textContent = "Demo Mode preview — run `spotdeck auth` to stream real Spotify audio here.";
-        btnActivate.disabled = true;
+        statusEl.textContent = "Demo / Audius Web Speaker ready — click 'Activate Audio' to unlock audio.";
         reportStatus(false, "Demo mode preview");
+        return;
+      }
+      if (!info.access_token) {
+        statusEl.textContent = "Audius Web Speaker ready! Click 'Activate Audio' once to unlock browser playback.";
+        reportStatus(false, "Audius ready");
         return;
       }
 
@@ -164,32 +348,6 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
         btnTransfer.disabled = false;
         reportStatus(true, "Connected");
       });
-
-      // Local zero-quota command bridge from SpotDeck TUI -> Spotify Web Playback SDK
-      async function pollLocalCommands() {
-        if (!player || demoMode) return;
-        try {
-          const resp = await fetch("/api/commands", {
-            cache: "no-store",
-            headers: { "X-SpotDeck-Nonce": SESSION_NONCE },
-          });
-          if (!resp.ok) return;
-          const data = await resp.json();
-          for (const cmd of data.commands || []) {
-            if (cmd.action === "toggle_play") await player.togglePlay();
-            else if (cmd.action === "pause") await player.pause();
-            else if (cmd.action === "resume") await player.resume();
-            else if (cmd.action === "next") await player.nextTrack();
-            else if (cmd.action === "previous") await player.previousTrack();
-            else if (cmd.action === "seek") await player.seek(Number(cmd.value) || 0);
-            else if (cmd.action === "volume") {
-              const v = Math.max(0, Math.min(1, Number(cmd.value) / 100));
-              await player.setVolume(v);
-            }
-          }
-        } catch (_) {}
-      }
-      setInterval(pollLocalCommands, 350);
 
       player.addListener("not_ready", () => {
         statusEl.textContent = "Speaker went offline. Reconnecting…";
@@ -239,9 +397,22 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
           next_tracks: nextTracks,
         };
         if (stateTimer) clearTimeout(stateTimer);
-        stateTimer = setTimeout(() => {
-          reportStatus(true, state.paused ? "Paused" : "Playing", payload);
-        }, 200);
+        stateTimer = setTimeout(async () => {
+          let volumePercent = currentVolumePercent;
+          try {
+            if (player && typeof player.getVolume === "function") {
+              const vol = await player.getVolume();
+              if (typeof vol === "number" && !Number.isNaN(vol)) {
+                volumePercent = Math.round(Math.max(0, Math.min(1, vol)) * 100);
+                currentVolumePercent = volumePercent;
+              }
+            }
+          } catch (_) {}
+          reportStatus(true, state.paused ? "Paused" : "Playing", {
+            ...payload,
+            volume_percent: volumePercent,
+          });
+        }, 50);
       });
 
       player.addListener("authentication_error", ({ message }) => {
@@ -263,15 +434,28 @@ WEB_PLAYER_HTML = """<!DOCTYPE html>
     }
 
     btnActivate.addEventListener("click", async () => {
+      try {
+        directAudio.muted = true;
+        await directAudio.play().catch(() => {});
+        directAudio.pause();
+        directAudio.muted = false;
+        reportAudioStatus({ ready: true });
+      } catch (_) {}
       if (player) {
         if (typeof player.activateElement === "function") {
           await player.activateElement();
         }
         await transferHere();
+      } else {
+        statusEl.textContent = "Audio unlocked! Play any Audius track from your terminal.";
       }
     });
 
     btnTransfer.addEventListener("click", transferHere);
+
+    // Ensure command poller & direct audio work even if Spotify SDK script hasn't fired yet
+    startCommandPoller();
+    reportAudioStatus({ ready: true });
 
     window.onSpotifyWebPlaybackSDKReady = () => {
       initPlayer().catch((err) => {
@@ -294,12 +478,26 @@ class WebPlayerStatus:
     message: str = "Stopped"
     last_heartbeat: float = 0.0
     current_track_id: str = ""
+    volume_percent: int = 80
     playback: PlaybackState | None = None
     next_tracks: list[Track] = field(default_factory=list)
 
 
+@dataclass
+class DirectAudioStatus:
+    ready: bool = False
+    playing: bool = False
+    track_id: str = ""
+    position_ms: int = 0
+    duration_ms: int = 0
+    volume_percent: int = 80
+    ended: bool = False
+    error: str = ""
+    last_heartbeat: float = 0.0
+
+
 class WebPlayerServer:
-    """Embedded local HTTP server hosting Spotify's official Web Playback SDK."""
+    """Embedded local HTTP server hosting Spotify's official Web Playback SDK & Audius direct audio."""
 
     def __init__(
         self,
@@ -316,24 +514,86 @@ class WebPlayerServer:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._cmd_cond = threading.Condition(self._lock)
+        self._stopping = False
         self._status = WebPlayerStatus(device_name=device_name)
+        self._audio_status = DirectAudioStatus()
         self._commands: list[dict[str, Any]] = []
         self._nonce: str = secrets.token_urlsafe(32)
+
+    def set_token_getter(self, token_getter: Callable[[], str] | None) -> None:
+        with self._lock:
+            self._token_getter = token_getter
 
     @property
     def session_nonce(self) -> str:
         return self._nonce
+
+    def enqueue_audio_command(self, action: str, value: Any = None) -> bool:
+        """Queue a direct HTML5 audio command (Audius) for the Web Speaker browser tab."""
+        with self._lock:
+            if not self.is_running:
+                return False
+            if action == "audio_volume" and value is not None:
+                try:
+                    self._audio_status.volume_percent = max(0, min(100, int(round(float(value)))))
+                except (TypeError, ValueError):
+                    pass
+            if action == "audio_play":
+                self._audio_status.ended = False
+                self._audio_status.error = ""
+            self._commands.append({"action": action, "value": value})
+            self._cmd_cond.notify_all()
+            return True
+
+    def audio_status(self) -> DirectAudioStatus:
+        with self._lock:
+            return DirectAudioStatus(
+                ready=self._audio_status.ready,
+                playing=self._audio_status.playing,
+                track_id=self._audio_status.track_id,
+                position_ms=self._audio_status.position_ms,
+                duration_ms=self._audio_status.duration_ms,
+                volume_percent=self._audio_status.volume_percent,
+                ended=self._audio_status.ended,
+                error=self._audio_status.error,
+                last_heartbeat=self._audio_status.last_heartbeat,
+            )
+
+    def consume_audio_ended(self) -> bool:
+        with self._lock:
+            if self._audio_status.ended:
+                self._audio_status.ended = False
+                return True
+            return False
 
     def enqueue_command(self, action: str, value: Any = None) -> bool:
         """Queue a playback command directly for the browser Web Playback SDK (0 Web API quota)."""
         with self._lock:
             if not self.is_running or not self._status.ready:
                 return False
+            if action == "volume" and value is not None:
+                try:
+                    vol = max(0, min(100, int(round(float(value)))))
+                    self._status.volume_percent = vol
+                    if self._status.playback and self._status.playback.device:
+                        self._status.playback.device.volume_percent = vol
+                except (TypeError, ValueError):
+                    pass
             self._commands.append({"action": action, "value": value})
+            self._cmd_cond.notify_all()
             return True
 
     def pop_commands(self) -> list[dict[str, Any]]:
         with self._lock:
+            out = list(self._commands)
+            self._commands.clear()
+            return out
+
+    def wait_for_commands(self, timeout: float = 15.0) -> list[dict[str, Any]]:
+        with self._cmd_cond:
+            if not self._commands and not self._stopping:
+                self._cmd_cond.wait(timeout=timeout)
             out = list(self._commands)
             self._commands.clear()
             return out
@@ -358,6 +618,7 @@ class WebPlayerServer:
                 message=self._status.message,
                 last_heartbeat=self._status.last_heartbeat,
                 current_track_id=self._status.current_track_id,
+                volume_percent=self._status.volume_percent,
                 playback=self._status.playback,
                 next_tracks=list(self._status.next_tracks),
             )
@@ -401,8 +662,15 @@ class WebPlayerServer:
                 if self.path == "/api/token":
                     if not self._check_nonce():
                         return
-                    if parent.demo_mode or parent._token_getter is None:
-                        payload = {"demo": True, "device_name": parent.device_name}
+                    if parent.demo_mode:
+                        payload: dict[str, Any] = {"demo": True, "device_name": parent.device_name}
+                        code = 200
+                    elif parent._token_getter is None:
+                        payload = {
+                            "demo": False,
+                            "access_token": "",
+                            "device_name": parent.device_name,
+                        }
                         code = 200
                     else:
                         try:
@@ -425,6 +693,40 @@ class WebPlayerServer:
                     self.wfile.write(body)
                     return
 
+                if self.path.startswith("/api/events"):
+                    parsed_req = urllib.parse.urlparse(self.path)
+                    if parsed_req.path != "/api/events":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    qs = urllib.parse.parse_qs(parsed_req.query)
+                    provided = (qs.get("nonce") or [self.headers.get("X-SpotDeck-Nonce") or ""])[0]
+                    if not secrets.compare_digest(provided, parent._nonce):
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b": connected\n\n")
+                        self.wfile.flush()
+                        while parent.is_running and not parent._stopping:
+                            cmds = parent.wait_for_commands(timeout=15.0)
+                            if not parent.is_running or parent._stopping:
+                                break
+                            if cmds:
+                                chunk = f"data: {json.dumps({'commands': cmds})}\n\n".encode("utf-8")
+                            else:
+                                chunk = b": ping\n\n"
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
                 if self.path == "/api/commands":
                     if not self._check_nonce():
                         return
@@ -444,7 +746,7 @@ class WebPlayerServer:
             def do_POST(self) -> None:  # noqa: N802
                 if not self._check_local():
                     return
-                if self.path != "/api/status":
+                if self.path not in ("/api/status", "/api/audio/status"):
                     self.send_response(404)
                     self.end_headers()
                     return
@@ -457,6 +759,33 @@ class WebPlayerServer:
                 except ValueError:
                     self.send_response(400)
                     self.end_headers()
+                    return
+
+                if self.path == "/api/audio/status":
+                    with parent._lock:
+                        parent._audio_status.ready = bool(data.get("ready", True))
+                        if "playing" in data:
+                            parent._audio_status.playing = bool(data.get("playing", False))
+                        if "track_id" in data:
+                            parent._audio_status.track_id = str(data.get("track_id") or "")
+                        if "position_ms" in data and isinstance(data["position_ms"], (int, float)):
+                            parent._audio_status.position_ms = max(0, int(data["position_ms"]))
+                        if "duration_ms" in data and isinstance(data["duration_ms"], (int, float)):
+                            parent._audio_status.duration_ms = max(0, int(data["duration_ms"]))
+                        raw_aud_vol = data.get("volume_percent")
+                        if isinstance(raw_aud_vol, (int, float)) and not isinstance(raw_aud_vol, bool):
+                            parent._audio_status.volume_percent = max(0, min(100, int(round(raw_aud_vol))))
+                        if "ended" in data:
+                            parent._audio_status.ended = bool(data["ended"])
+                        if "error" in data:
+                            parent._audio_status.error = str(data.get("error") or "")
+                        parent._audio_status.last_heartbeat = time.time()
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 raw_next: Any = data.get("next_tracks")
                 parsed_next: list[Track] | None = None
@@ -476,6 +805,17 @@ class WebPlayerServer:
                                     duration_ms=int(item.get("duration_ms") or 0),
                                 )
                             )
+                raw_vol = data.get("volume_percent")
+                parsed_vol: int | None = None
+                if isinstance(raw_vol, (int, float)) and not isinstance(raw_vol, bool):
+                    parsed_vol = max(0, min(100, int(round(raw_vol))))
+
+                with parent._lock:
+                    effective_vol = (
+                        parsed_vol if parsed_vol is not None else parent._status.volume_percent
+                    )
+                    parent._status.volume_percent = effective_vol
+
                 raw_cur: Any = data.get("current_track")
                 parsed_playback: PlaybackState | None = None
                 if isinstance(raw_cur, dict) and raw_cur.get("name"):
@@ -503,7 +843,7 @@ class WebPlayerServer:
                             name=parent.device_name,
                             type="Computer",
                             is_active=True,
-                            volume_percent=80,
+                            volume_percent=effective_vol,
                         ),
                         shuffle_state=bool(data.get("shuffle_state", False)),
                         repeat_state=str(data.get("repeat_state") or "off"),
@@ -538,6 +878,8 @@ class WebPlayerServer:
             # Fallback to any free local port if 8890 is busy
             server = ThreadingHTTPServer((bind_host, 0), Handler)
 
+        server.daemon_threads = True
+        self._stopping = False
         self._server = server
         with self._lock:
             self._status.running = True
@@ -553,6 +895,9 @@ class WebPlayerServer:
     def stop(self) -> str:
         if not self._server:
             return "Web Speaker is not running."
+        with self._cmd_cond:
+            self._stopping = True
+            self._cmd_cond.notify_all()
         srv = self._server
         self._server = None
         srv.shutdown()
@@ -563,6 +908,8 @@ class WebPlayerServer:
             self._status.device_id = ""
             self._status.message = "Stopped"
             self._status.current_track_id = ""
+            self._status.volume_percent = 80
             self._status.playback = None
             self._status.next_tracks = []
+            self._audio_status = DirectAudioStatus()
         return "Stopped SpotDeck Web Speaker."

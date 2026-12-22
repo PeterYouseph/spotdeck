@@ -14,6 +14,7 @@ from rich.table import Table
 
 from spotdeck import __version__
 from spotdeck.archiver import archive_playlist, format_cron_line
+from spotdeck.audius import AudiusClient, DemoAudiusClient
 from spotdeck.auth import AuthError, SpotifyAuthManager
 from spotdeck.config import AppConfig, load_config, save_config
 from spotdeck.daemon_service import install_daemon_service, uninstall_daemon_service
@@ -35,7 +36,29 @@ from spotdeck.wrapped_export import export_wrapped_html
 console = Console()
 
 
-def _build_client(cfg: AppConfig, demo: bool) -> SpotifyClientProtocol:
+def _resolve_provider(args: argparse.Namespace, cfg: AppConfig) -> str:
+    raw = str(getattr(args, "provider", "") or "").strip().lower()
+    if raw in ("spotify", "audius"):
+        return raw
+    return cfg.active_provider if cfg.active_provider in ("spotify", "audius") else "spotify"
+
+
+def _build_client(
+    cfg: AppConfig, demo: bool, provider: str = ""
+) -> SpotifyClientProtocol:
+    chosen = (provider or cfg.active_provider or "spotify").strip().lower()
+    if chosen == "audius":
+        if demo:
+            return DemoAudiusClient()
+        return AudiusClient(
+            app_name=cfg.audius.app_name,
+            api_key=cfg.audius.api_key,
+            handle=cfg.audius.handle,
+            library_path=cfg.audius_library_path,
+            audio_backend=cfg.audius.audio_backend,
+            mpv_binary=cfg.audius.mpv_binary,
+        )
+
     if demo:
         return DemoSpotifyClient()
     auth = SpotifyAuthManager(cfg.client_id, cfg.redirect_uri, cfg.token_path)
@@ -43,12 +66,77 @@ def _build_client(cfg: AppConfig, demo: bool) -> SpotifyClientProtocol:
         raise AuthError(
             "Spotify is not connected yet.\n"
             "• Run `spotdeck auth` to connect your Spotify Premium account (2 mins, $0)\n"
-            "• Or run `spotdeck --demo` right now to explore the TUI offline!"
+            "• Or run `spotdeck --provider audius` right now (free open API, no login needed!)\n"
+            "• Or run `spotdeck --demo` to explore offline!"
         )
     return SpotifyClient(auth)
 
 
+def _build_available_clients(
+    cfg: AppConfig, demo: bool
+) -> dict[str, SpotifyClientProtocol]:
+    if demo:
+        return {
+            "spotify": DemoSpotifyClient(),
+            "audius": DemoAudiusClient(),
+        }
+    clients: dict[str, SpotifyClientProtocol] = {}
+    sp_auth = SpotifyAuthManager(cfg.client_id, cfg.redirect_uri, cfg.token_path)
+    if cfg.client_id and sp_auth.has_token:
+        clients["spotify"] = SpotifyClient(sp_auth)
+
+    # Audius uses a free open REST API — always ready with zero login required!
+    clients["audius"] = AudiusClient(
+        app_name=cfg.audius.app_name,
+        api_key=cfg.audius.api_key,
+        handle=cfg.audius.handle,
+        library_path=cfg.audius_library_path,
+        audio_backend=cfg.audius.audio_backend,
+        mpv_binary=cfg.audius.mpv_binary,
+    )
+    return clients
+
+
+def _cmd_auth_audius(args: argparse.Namespace, cfg: AppConfig) -> int:
+    console.print(
+        Panel.fit(
+            "[bold #CC0FE0]SpotDeck · Audius Open API Setup (Optional)[/]\n\n"
+            "Audius works immediately with [bold]zero login or API key[/]!\n"
+            "Optionally set your public Audius [bold]@handle[/] (to load your public playlists\n"
+            "& favorites) and/or a free Audius API key from [bold]https://api.audius.co/[/].",
+            border_style="#CC0FE0",
+        )
+    )
+
+    handle = (getattr(args, "handle", "") or "").strip().lstrip("@")
+    if not handle and not getattr(args, "api_key", ""):
+        existing_h = f" [{cfg.audius.handle}]" if cfg.audius.handle else " [leave blank to skip]"
+        entered_h = console.input(f"Audius public @handle{existing_h}: ").strip().lstrip("@")
+        handle = entered_h or cfg.audius.handle
+
+    api_key = (getattr(args, "api_key", "") or "").strip()
+    if not api_key and not getattr(args, "handle", ""):
+        existing_k = " [saved]" if cfg.audius.api_key else " [optional, Enter to skip]"
+        entered_k = console.input(
+            f"Optional Audius API Key{existing_k}: ", password=True
+        ).strip()
+        api_key = entered_k or cfg.audius.api_key
+
+    cfg.audius.handle = handle
+    cfg.audius.api_key = api_key
+    saved_path = save_config(cfg)
+    console.print(
+        f"[bold #CC0FE0]Audius Ready![/] Settings saved to {saved_path}.\n"
+        "Run [bold]spotdeck --provider audius[/] (or press [bold]m[/] inside SpotDeck to switch anytime)!"
+    )
+    return 0
+
+
 def cmd_auth(args: argparse.Namespace, cfg: AppConfig) -> int:
+    provider = str(getattr(args, "service", "spotify") or "spotify").strip().lower()
+    if provider == "audius":
+        return _cmd_auth_audius(args, cfg)
+
     console.print(
         Panel.fit(
             "[bold #1DB954]SpotDeck · Zero-Infra Spotify PKCE Setup[/]\n\n"
@@ -97,16 +185,39 @@ def cmd_ui(args: argparse.Namespace, cfg: AppConfig) -> int:
     from spotdeck.tui import SpotDeckApp
 
     db = HistoryDB(cfg.db_path)
-    try:
-        client = _build_client(cfg, demo=args.demo)
-    except AuthError as exc:
-        console.print(Panel(str(exc), title="SpotDeck Setup Required", border_style="yellow"))
-        return 1
+    requested = str(getattr(args, "provider", "") or "").strip().lower()
+    clients = _build_available_clients(cfg, demo=args.demo)
+
+    if not clients:
+        try:
+            _build_client(cfg, demo=args.demo, provider=requested or cfg.active_provider)
+        except AuthError as exc:
+            console.print(Panel(str(exc), title="SpotDeck Setup Required", border_style="yellow"))
+            return 1
+
+    if requested and requested not in clients:
+        try:
+            _build_client(cfg, demo=args.demo, provider=requested)
+        except AuthError as exc:
+            console.print(Panel(str(exc), title="SpotDeck Setup Required", border_style="yellow"))
+            return 1
+
+    active_provider = (
+        requested
+        if requested in clients
+        else (
+            cfg.active_provider
+            if cfg.active_provider in clients
+            else next(iter(clients))
+        )
+    )
+    client = clients[active_provider]
 
     if getattr(args, "theme", ""):
         cfg.theme = str(args.theme).strip()
 
-    token_getter = client.auth.get_access_token if isinstance(client, SpotifyClient) else None
+    sp_client = clients.get("spotify")
+    token_getter = sp_client.auth.get_access_token if isinstance(sp_client, SpotifyClient) else None
     app = SpotDeckApp(
         client=client,
         config=cfg,
@@ -116,6 +227,8 @@ def cmd_ui(args: argparse.Namespace, cfg: AppConfig) -> int:
         start_speaker=getattr(args, "speaker", False),
         start_web_speaker=getattr(args, "web_speaker", False),
         token_getter=token_getter,
+        clients=clients,
+        active_provider=active_provider,
     )
     app.run()
     return 0
@@ -133,7 +246,7 @@ def cmd_daemon(args: argparse.Namespace, cfg: AppConfig) -> int:
 
     db = HistoryDB(cfg.db_path)
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
     except AuthError as exc:
         console.print(f"[red]{exc}[/]")
         return 1
@@ -246,7 +359,7 @@ def cmd_stats(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 def cmd_radio(args: argparse.Namespace, cfg: AppConfig) -> int:
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
     except AuthError as exc:
         console.print(f"[red]{exc}[/]")
         return 1
@@ -284,7 +397,7 @@ def cmd_radio(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 def cmd_like(args: argparse.Namespace, cfg: AppConfig) -> int:
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
     except AuthError as exc:
         console.print(f"[red]{exc}[/]")
         return 1
@@ -309,7 +422,7 @@ def cmd_like(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 def cmd_vibe(args: argparse.Namespace, cfg: AppConfig) -> int:
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
     except AuthError as exc:
         console.print(f"[red]{exc}[/]")
         return 1
@@ -349,7 +462,7 @@ def cmd_vibe(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 def cmd_playlist(args: argparse.Namespace, cfg: AppConfig) -> int:
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
     except AuthError as exc:
         console.print(f"[red]{exc}[/]")
         return 1
@@ -383,7 +496,7 @@ def cmd_playlist(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 def cmd_flow(args: argparse.Namespace, cfg: AppConfig) -> int:
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
     except AuthError as exc:
         console.print(f"[red]{exc}[/]")
         return 1
@@ -411,7 +524,7 @@ def cmd_hook(args: argparse.Namespace, cfg: AppConfig) -> int:
             return 1
 
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
     except AuthError as exc:
         console.print(f"[red]{exc}[/]")
         return 1
@@ -437,7 +550,7 @@ def cmd_archive(args: argparse.Namespace, cfg: AppConfig) -> int:
         return 0
 
     try:
-        client = _build_client(cfg, demo=args.demo)
+        client = _build_client(cfg, demo=args.demo, provider=_resolve_provider(args, cfg))
         res = archive_playlist(client, src, dst, db=HistoryDB(cfg.db_path))
     except Exception as exc:
         console.print(f"[bold red]Archive error:[/] {exc}")
@@ -538,29 +651,35 @@ def cmd_webplayer(args: argparse.Namespace, cfg: AppConfig) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spotdeck",
-        description="SpotDeck — Zero-infra Terminal Spotify Cockpit, Tracker & Flow State Auto-DJ.",
+        description="SpotDeck — Zero-infra Terminal Music Cockpit (Spotify, Audius & more), Tracker & Flow State Auto-DJ.",
     )
     parser.add_argument("--version", action="version", version=f"spotdeck {__version__}")
+    parser.add_argument("--provider", choices=["spotify", "audius"], default="", help="Active music service")
     parser.add_argument("--demo", action="store_true", help="Run with offline interactive demo data")
     parser.add_argument("--flow", action="store_true", help="Start Flow State Pomodoro immediately")
     parser.add_argument("--theme", default="", help="Color theme (e.g. spotdeck, dracula, nord, ansi-dark)")
-    parser.add_argument("--web-speaker", action="store_true", help="Start Official-DRM Web Speaker automatically")
+    parser.add_argument("--web-speaker", action="store_true", help="Start Web Speaker automatically")
     parser.add_argument("--speaker", action="store_true", help="Auto-start legacy WSL go-librespot speaker")
 
     sub = parser.add_subparsers(dest="command")
 
     p_ui = sub.add_parser("ui", help="Launch the Textual Terminal Cockpit (default)")
+    p_ui.add_argument("--provider", choices=["spotify", "audius"], default="", help="Active music service")
     p_ui.add_argument("--demo", action="store_true", help="Run in offline demo mode")
     p_ui.add_argument("--flow", action="store_true", help="Start Flow State Pomodoro immediately")
     p_ui.add_argument("--theme", default="", help="Color theme (e.g. spotdeck, dracula, nord, ansi-dark)")
-    p_ui.add_argument("--web-speaker", action="store_true", help="Start Official-DRM Web Speaker automatically")
+    p_ui.add_argument("--web-speaker", action="store_true", help="Start Web Speaker automatically")
     p_ui.add_argument("--speaker", action="store_true", help="Auto-start legacy WSL go-librespot speaker")
 
-    p_auth = sub.add_parser("auth", help="Connect your Spotify Premium account via PKCE OAuth")
+    p_auth = sub.add_parser("auth", help="Connect Spotify (PKCE) or configure optional Audius handle/key")
+    p_auth.add_argument("service", nargs="?", default="spotify", choices=["spotify", "audius"], help="Service to configure (default: spotify)")
     p_auth.add_argument("--client-id", default="", help="Spotify Developer Client ID")
+    p_auth.add_argument("--handle", default="", help="Optional Audius public @handle")
+    p_auth.add_argument("--api-key", default="", help="Optional free Audius API key")
     p_auth.add_argument("--no-browser", action="store_true", help="Print URL instead of opening browser")
 
     p_daemon = sub.add_parser("daemon", help="Run headless SQLite listening tracker daemon")
+    p_daemon.add_argument("--provider", choices=["spotify", "audius"], default="")
     p_daemon.add_argument("--interval", type=float, default=None, help="Poll interval in seconds")
     p_daemon.add_argument("--max-polls", type=int, default=0, help="Stop after N polls (0 = run forever)")
     p_daemon.add_argument("--install-service", action="store_true", help="Install systemd --user auto-start service")
@@ -574,25 +693,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--export", default="", help="Export shareable HTML Wrapped report to path")
     p_stats.add_argument("--demo", action="store_true", help="Seed sample plays if DB is empty")
 
-    p_radio = sub.add_parser("radio", help="Go to Radio (Spotify station URI + DIY Seed Radio fallback)")
+    p_radio = sub.add_parser("radio", help="Go to Radio (station URI + DIY Seed Radio fallback)")
     p_radio.add_argument("query", nargs="?", default="", help="Optional track/artist seed (defaults to currently playing)")
+    p_radio.add_argument("--provider", choices=["spotify", "audius"], default="")
     p_radio.add_argument("--count", type=int, default=8, help="Tracks to queue if DIY fallback runs")
     p_radio.add_argument("--demo", action="store_true")
 
     p_like = sub.add_parser("like", help="Save/remove currently playing track in Liked Songs")
+    p_like.add_argument("--provider", choices=["spotify", "audius"], default="")
     p_like.add_argument("--remove", action="store_true", help="Remove from Liked Songs instead of saving")
     p_like.add_argument("--demo", action="store_true")
 
     p_vibe = sub.add_parser("vibe", help="DIY Mood/Vibe Queue DJ (ListenBrainz/Last.fm/Ollama)")
     p_vibe.add_argument("prompt", help="Mood or vibe description (e.g. 'lofi coding')")
+    p_vibe.add_argument("--provider", choices=["spotify", "audius"], default="")
     p_vibe.add_argument("--count", type=int, default=6, help="Number of tracks (1-20)")
-    p_vibe.add_argument("--queue", action="store_true", help="Add discovered tracks to Spotify queue")
+    p_vibe.add_argument("--queue", action="store_true", help="Add discovered tracks to queue")
     p_vibe.add_argument("--playlist", default="", help="Save discovered tracks to a new playlist")
     p_vibe.add_argument("--demo", action="store_true")
 
     p_pl = sub.add_parser("playlist", help="Playlist power-tools (dedupe, sort, merge)")
     p_pl.add_argument("action", choices=["dedupe", "sort", "merge"])
     p_pl.add_argument("source", help="Source playlist name or ID")
+    p_pl.add_argument("--provider", choices=["spotify", "audius"], default="")
     p_pl.add_argument("--by", default="release_date", choices=["release_date", "artist", "name", "duration"])
     p_pl.add_argument("--desc", action="store_true", help="Sort descending")
     p_pl.add_argument("--other", default="", help="Second playlist name/ID for merge")
@@ -601,17 +724,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_flow = sub.add_parser("flow", help="Trigger Flow State focus/break playlist switch")
     p_flow.add_argument("action", choices=["focus", "break", "stop"])
+    p_flow.add_argument("--provider", choices=["spotify", "audius"], default="")
     p_flow.add_argument("--long", action="store_true", help="Use long break duration")
     p_flow.add_argument("--demo", action="store_true")
 
     p_hook = sub.add_parser("hook", help="Trigger dev/git hooks (build-pass, build-fail, commit, install-git)")
     p_hook.add_argument("event", help="Hook event name or 'install-git'")
-    p_hook.add_argument("--target", default="", help="Override playlist/track name or Spotify URI")
+    p_hook.add_argument("--provider", choices=["spotify", "audius"], default="")
+    p_hook.add_argument("--target", default="", help="Override playlist/track name or URI")
     p_hook.add_argument("--queue", action="store_true", help="Add track to queue instead of interrupting")
     p_hook.add_argument("--repo", default=".", help="Git repo path for install-git")
     p_hook.add_argument("--demo", action="store_true")
 
     p_arch = sub.add_parser("archive", help="Archive Discover Weekly (or any playlist) without duplicates")
+    p_arch.add_argument("--provider", choices=["spotify", "audius"], default="")
     p_arch.add_argument("--source", default="", help="Source playlist name or ID")
     p_arch.add_argument("--target", default="", help="Target archive playlist name or ID")
     p_arch.add_argument("--cron", action="store_true", help="Print Monday 09:00 crontab entry")
