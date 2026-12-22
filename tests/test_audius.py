@@ -243,8 +243,8 @@ async def test_tui_live_provider_switcher_between_spotify_and_audius(
         await pilot.pause()
         assert app.client.check_saved_tracks(["au_1"]) == [True]
 
-        # Press 'm' again to switch back to Spotify
-        await pilot.press("m")
+        # Switch back to Spotify via provider switcher
+        await app._switch_provider("spotify")
         await pilot.pause(0.2)
         assert app._active_provider == "spotify"
         assert "Midnight Compile" in str(app.query_one("#track-title", Static).render())

@@ -31,7 +31,7 @@ from textual.widgets import (
 from spotdeck.archiver import archive_playlist
 from spotdeck.art import VISUAL_MODE_LABELS, VISUAL_MODES, AlbumArtRenderer
 from spotdeck.audius import AudiusClient, DemoAudiusClient
-from spotdeck.config import AppConfig, save_config
+from spotdeck.config import SUPPORTED_PROVIDERS, AppConfig, save_config
 from spotdeck.db import HistoryDB
 from spotdeck.flow import FlowStateEngine
 from spotdeck.librespot import LibrespotManager
@@ -41,6 +41,17 @@ from spotdeck.playlists import (
     copy_to_clipboard,
     deduplicate_playlist,
     sort_playlist,
+)
+from spotdeck.providers import (
+    DemoInternetArchiveClient,
+    DemoJellyfinClient,
+    DemoLocalMusicClient,
+    DemoRadioBrowserClient,
+    DemoSubsonicClient,
+    DemoYouTubeClient,
+    DirectAudioClientBase,
+    YouTubeClient,
+    get_provider_capabilities,
 )
 from spotdeck.radio import start_radio
 from spotdeck.spotify import (
@@ -515,8 +526,19 @@ class SpotDeckApp(App[None]):
         self._clients: dict[str, SpotifyClientProtocol] = dict(clients) if clients else {}
         primary_provider = str(getattr(client, "provider_name", "spotify"))
         self._clients.setdefault(primary_provider, client)
-        if demo_mode and "audius" not in self._clients:
-            self._clients["audius"] = DemoAudiusClient()
+        if demo_mode:
+            demo_defaults: dict[str, Any] = {
+                "audius": DemoAudiusClient,
+                "radio": DemoRadioBrowserClient,
+                "local": DemoLocalMusicClient,
+                "youtube": DemoYouTubeClient,
+                "archive": DemoInternetArchiveClient,
+                "subsonic": DemoSubsonicClient,
+                "jellyfin": DemoJellyfinClient,
+            }
+            for prov_id, cls in demo_defaults.items():
+                if prov_id not in self._clients:
+                    self._clients[prov_id] = cls()
 
         chosen = (active_provider or primary_provider).strip().lower()
         self._active_provider: str = chosen if chosen in self._clients else primary_provider
@@ -543,12 +565,15 @@ class SpotDeckApp(App[None]):
             demo_mode=demo_mode,
         )
         for prov_client in self._clients.values():
-            if isinstance(prov_client, AudiusClient):
-                prov_client.attach_web_player(self.web_player)
+            attach_fn = getattr(prov_client, "attach_web_player", None)
+            if callable(attach_fn):
+                attach_fn(self.web_player)
         self._audio_mode: str = "remote"
         self._karaoke_fullscreen: bool = False
         self._web_speaker_was_ready: bool = False
         self._last_audio_wp_heartbeat: float = 0.0
+        self._last_yt_wp_heartbeat: float = 0.0
+        self._stats_provider: str = "all"
         self._visual_mode: str = (
             config.visual_mode if config.visual_mode in VISUAL_MODES else "art"
         )
@@ -578,6 +603,8 @@ class SpotDeckApp(App[None]):
         self._visual_warm_task: asyncio.Task[None] | None = None
         self._delayed_refresh_timer: Any = None
         self._queue_refresh_timer: Any = None
+        self._poll_timer: Any = None
+        self._clock_timer: Any = None
         self._queue_refresh_in_flight: bool = False
         self._last_rendered_time_str: str = ""
         self._last_rendered_lyric_key: tuple[str, int, str] | None = None
@@ -613,17 +640,15 @@ class SpotDeckApp(App[None]):
                             yield Button("Album", id="btn-album")
                             yield Button("Visual", id="btn-visual")
                         yield Label("Music Service:")
-                        sp_label = "● Spotify" if "spotify" in self._clients else "○ Spotify (run `spotdeck auth`)"
-                        au_label = (
-                            "● Audius (Free Open API)"
-                            if "audius" in self._clients
-                            else "○ Audius"
-                        )
+                        provider_options = []
+                        for pid in SUPPORTED_PROVIDERS:
+                            cap = get_provider_capabilities(pid)
+                            if pid in self._clients:
+                                provider_options.append((f"● {cap.label}", pid))
+                            else:
+                                provider_options.append((f"○ {cap.label} (setup)", pid))
                         yield Select[str](
-                            options=[
-                                (sp_label, "spotify"),
-                                (au_label, "audius"),
-                            ],
+                            options=provider_options,
                             allow_blank=False,
                             value=self._active_provider,
                             id="provider-select",
@@ -676,7 +701,7 @@ class SpotDeckApp(App[None]):
                             )
                             yield Button("Vibe Queue", id="btn-vibe-queue", variant="primary")
                         yield DataTable(id="search-results", cursor_type="row")
-                        yield Static("YOUR PLAYLISTS", classes="panel-title")
+                        yield Static("YOUR PLAYLISTS", id="playlists-panel-title", classes="panel-title")
                         with Horizontal(classes="inline-row"):
                             yield Button("Play Playlist", id="btn-play-playlist", variant="success")
                             yield Button("Playlist Radio", id="btn-radio-playlist")
@@ -690,9 +715,20 @@ class SpotDeckApp(App[None]):
                             yield Button("7d", id="btn-stats-7")
                             yield Button("30d", id="btn-stats-30", variant="primary")
                             yield Button("All", id="btn-stats-all")
+                            yield Select[str](
+                                options=[("All Services", "all")]
+                                + [
+                                    (get_provider_capabilities(pid).label, pid)
+                                    for pid in SUPPORTED_PROVIDERS
+                                ],
+                                allow_blank=False,
+                                value="all",
+                                id="stats-provider-select",
+                            )
                             yield Button("Refresh", id="btn-stats-refresh")
                             yield Button("Export HTML", id="btn-stats-export", variant="success")
                         yield Static("Loading local SQLite listening stats...", id="stats-summary")
+                        yield Static("", id="stats-services")
                         yield Static("", id="stats-heatmap")
                         with Horizontal(id="stats-tables"):
                             yield DataTable(id="top-tracks-table")
@@ -793,16 +829,13 @@ class SpotDeckApp(App[None]):
 
         if self._start_flow_on_mount:
             self.flow.start_focus()
-        if self._start_web_speaker_on_mount or (
-            self._active_provider == "audius"
-            and not self.demo_mode
-            and self.config.audius.audio_backend == "web_speaker"
-        ):
+        if self._start_web_speaker_on_mount or self._provider_needs_web_speaker(self._active_provider):
             self._set_audio_mode("web_speaker")
         elif self._start_speaker_on_mount:
             ok, msg = self.librespot.start()
             self._set_status(msg if ok else f"Speaker: {msg}")
 
+        self._apply_provider_ui()
         self._refresh_stats_view()
         self._refresh_flow_view()
         self._refresh_speaker_view()
@@ -818,15 +851,20 @@ class SpotDeckApp(App[None]):
             if self.demo_mode
             else max(8.0, self.config.poll_interval_seconds)
         )
-        self.set_interval(safe_interval, self._poll_spotify)
-        self.set_interval(0.5, self._tick_ui_clock)
+        self._poll_timer = self.set_interval(safe_interval, self._poll_spotify)
+        self._clock_timer = self.set_interval(0.5, self._tick_ui_clock)
 
     async def on_unmount(self) -> None:
         self.tracker.flush()
         for task in (self._extras_task, self._visual_warm_task):
             if task and not task.done():
                 task.cancel()
-        for timer in (self._delayed_refresh_timer, self._queue_refresh_timer):
+        for timer in (
+            self._delayed_refresh_timer,
+            self._queue_refresh_timer,
+            self._poll_timer,
+            self._clock_timer,
+        ):
             if timer is not None:
                 try:
                     timer.stop()
@@ -930,15 +968,39 @@ class SpotDeckApp(App[None]):
         ta.add_columns("Top Artist", "Plays", "Mins")
 
         rp = self.query_one("#recent-plays-table", DataTable)
-        rp.add_columns("Time", "Track", "Artist", "Played", "Status", "Device")
+        rp.add_columns("Time", "Service", "Track", "Artist", "Played", "Status", "Device")
+
+    def _provider_needs_web_speaker(self, provider_id: str) -> bool:
+        if self.demo_mode:
+            return False
+        cap = get_provider_capabilities(provider_id)
+        if cap.uses_youtube_iframe:
+            return True
+        if cap.uses_web_speaker_direct_audio:
+            sub_cfg = getattr(self.config, provider_id, None)
+            backend = getattr(sub_cfg, "audio_backend", "web_speaker")
+            return str(backend) == "web_speaker"
+        return False
+
+    def _apply_provider_ui(self) -> None:
+        """Adapt Cockpit & Library labels, placeholders, and control availability per active service."""
+        cap = get_provider_capabilities(self._active_provider)
+        try:
+            self.query_one("#btn-album", Button).label = cap.album_button_label
+            self.query_one("#btn-radio", Button).disabled = not cap.supports_radio_action
+            self.query_one("#search-input", Input).placeholder = cap.search_placeholder
+            self.query_one("#playlists-panel-title", Static).update(cap.playlists_title)
+            self.query_one("#btn-load-liked", Button).label = cap.like_noun
+            if cap.is_live_stream:
+                self.query_one("#progress-bar", ProgressBar).update(total=100, progress=100)
+                self.query_one("#time-label", Static).update(f"[bold {cap.accent_color}]● LIVE[/]")
+        except Exception:
+            pass
 
     def _set_status(self, msg: str) -> None:
         mode_tag = "[bold cyan]DEMO[/]" if self.demo_mode else "[bold #1DB954]LIVE[/]"
-        prov_tag = (
-            "[bold #CC0FE0]AUDIUS[/]"
-            if self._active_provider == "audius"
-            else "[bold #1DB954]SPOTIFY[/]"
-        )
+        cap = get_provider_capabilities(self._active_provider)
+        prov_tag = f"[bold {cap.accent_color}]{cap.label.upper()}[/]"
         flow_st = self.flow.status()
         flow_tag = (
             f" · [bold #1DB954]FLOW:{flow_st.phase.value.upper()} {flow_st.formatted_remaining}[/]"
@@ -972,14 +1034,12 @@ class SpotDeckApp(App[None]):
                     sel.value = self._active_provider
             except Exception:
                 pass
-            if target == "audius":
-                self._set_status("Audius provider unavailable in this session")
-            else:
-                self._set_status("Spotify not connected yet — run `spotdeck auth` first")
+            cap = get_provider_capabilities(target)
+            self._set_status(cap.setup_hint or f"{cap.label} is not configured yet")
             return
 
-        # Pause local Audius audio cleanly if switching away from Audius
-        if self._active_provider == "audius":
+        # Pause local audio cleanly if switching away from a local/web-speaker provider
+        if self._active_provider != "spotify":
             try:
                 await asyncio.to_thread(self.client.pause)
             except Exception:
@@ -1024,16 +1084,13 @@ class SpotDeckApp(App[None]):
         except Exception:
             pass
 
-        if (
-            target == "audius"
-            and not self.demo_mode
-            and self.config.audius.audio_backend == "web_speaker"
-            and not self.web_player.is_running
-        ):
+        if self._provider_needs_web_speaker(target) and not self.web_player.is_running:
             self._set_audio_mode("web_speaker")
 
+        self._apply_provider_ui()
         self._refresh_speaker_view()
-        self._set_status(f"Switched music service to {target.capitalize()}")
+        cap = get_provider_capabilities(target)
+        self._set_status(f"Switched music service to {cap.label}")
         await asyncio.gather(
             self._poll_spotify(force_devices=True, force_queue=True),
             self._load_playlists(),
@@ -1042,7 +1099,11 @@ class SpotDeckApp(App[None]):
     async def action_cycle_provider(self) -> None:
         if self._input_is_focused():
             return
-        nxt = "audius" if self._active_provider == "spotify" else "spotify"
+        available = [p for p in SUPPORTED_PROVIDERS if p in self._clients]
+        if len(available) < 2:
+            return
+        idx = available.index(self._active_provider) if self._active_provider in available else 0
+        nxt = available[(idx + 1) % len(available)]
         await self._switch_provider(nxt)
 
     def _apply_local_playback(
@@ -1056,7 +1117,7 @@ class SpotDeckApp(App[None]):
                 self._queue_fetched_for_track_id = state.track.id
         self._queue = self._resolve_effective_queue(self._api_queue, state)
 
-        committed = self.tracker.process_state(state)
+        committed = self.tracker.process_state(state, provider=self._active_provider)
         if committed is not None:
             self._refresh_stats_view()
 
@@ -1369,6 +1430,12 @@ class SpotDeckApp(App[None]):
                 return False
 
         async def _fetch_lyrics() -> LyricsResult:
+            cap = get_provider_capabilities(self._active_provider)
+            if not cap.supports_lyrics:
+                return LyricsResult(
+                    track_id=track.id,
+                    plain="Live broadcast stream — synced lyrics are not applicable.",
+                )
             return await asyncio.to_thread(self.lyrics_provider.get_lyrics, track)
 
         art_text, liked, lyrics = await asyncio.gather(
@@ -1396,14 +1463,24 @@ class SpotDeckApp(App[None]):
             btn.variant = "default"
 
     def _tick_ui_clock(self) -> None:
-        on_cockpit = self.query_one("#main-tabs", TabbedContent).active == "tab-cockpit"
+        if not self.is_running:
+            return
+        try:
+            on_cockpit = self.query_one("#main-tabs", TabbedContent).active == "tab-cockpit"
+        except Exception:
+            return
         if on_cockpit and self._playback and self._playback.track:
             t = self._playback.track
+            cap = get_provider_capabilities(self._active_provider)
             pos = self._playback.estimated_progress_ms
-            dur = max(1, t.duration_ms)
-            bar = self.query_one("#progress-bar", ProgressBar)
-            bar.update(total=dur, progress=min(pos, dur))
-            time_str = f"{_fmt_ms(pos)} / {_fmt_ms(dur)}"
+            if cap.is_live_stream:
+                self.query_one("#progress-bar", ProgressBar).update(total=100, progress=100)
+                time_str = f"[bold {cap.accent_color}]● LIVE[/]"
+            else:
+                dur = max(1, t.duration_ms)
+                bar = self.query_one("#progress-bar", ProgressBar)
+                bar.update(total=dur, progress=min(pos, dur))
+                time_str = f"{_fmt_ms(pos)} / {_fmt_ms(dur)}"
             if time_str != self._last_rendered_time_str:
                 self._last_rendered_time_str = time_str
                 self.query_one("#time-label", Static).update(time_str)
@@ -1481,7 +1558,7 @@ class SpotDeckApp(App[None]):
                     self._queue = self._resolve_effective_queue(self._api_queue, self._playback)
                     self._render_queue()
                 self._refresh_speaker_view()
-        elif self._active_provider == "audius" and isinstance(self.client, AudiusClient):
+        elif isinstance(self.client, (AudiusClient, DirectAudioClientBase)):
             wp_aud = self.web_player.audio_status() if self.web_player.is_running else None
             if (
                 (wp_aud and (wp_aud.last_heartbeat > self._last_audio_wp_heartbeat or wp_aud.ended))
@@ -1490,10 +1567,19 @@ class SpotDeckApp(App[None]):
                 if wp_aud:
                     self._last_audio_wp_heartbeat = wp_aud.last_heartbeat
                     if wp_aud.error:
-                        self._set_status(f"Audius audio: {wp_aud.error}")
-                au_state = self.client.get_playback()
-                if au_state is not None:
-                    self._apply_local_playback(au_state, self.client.get_queue())
+                        self._set_status(f"Audio: {wp_aud.error}")
+                st_local = self.client.get_playback()
+                if st_local is not None:
+                    self._apply_local_playback(st_local, self.client.get_queue())
+        elif isinstance(self.client, YouTubeClient):
+            wp_yt = self.web_player.youtube_status() if self.web_player.is_running else None
+            if wp_yt and (wp_yt.last_heartbeat > self._last_yt_wp_heartbeat or wp_yt.ended):
+                self._last_yt_wp_heartbeat = wp_yt.last_heartbeat
+                if wp_yt.error:
+                    self._set_status(f"YouTube: {wp_yt.error}")
+                yt_state = self.client.get_playback()
+                if yt_state is not None:
+                    self._apply_local_playback(yt_state, self.client.get_queue())
 
     async def _warm_visual_mode(self, track: Track, mode: str) -> None:
         aw, ah = self._art_size
@@ -1515,14 +1601,10 @@ class SpotDeckApp(App[None]):
 
     def _render_playback(self) -> None:
         state = self._playback
+        cap = get_provider_capabilities(self._active_provider)
         if not state or not state.track:
             self.query_one("#track-title", Static).update("Nothing playing right now")
-            hint = (
-                "Search Audius or pick 'Audius Trending Now' in Tab 2 to stream free"
-                if self._active_provider == "audius"
-                else "Start Spotify on Windows/phone or pick a track"
-            )
-            self.query_one("#track-artist", Static).update(hint)
+            self.query_one("#track-artist", Static).update(cap.empty_playback_hint)
             self.query_one("#track-album", Static).update("")
             return
 
@@ -1530,20 +1612,26 @@ class SpotDeckApp(App[None]):
         play_icon = "▶" if state.is_playing else "⏸"
         vol = state.device.volume_percent if (state.device and state.device.volume_percent is not None) else "?"
         badges: list[str] = [f"Vol {vol}%"]
-        if state.shuffle_state:
+        if cap.is_live_stream:
+            badges.append("LIVE")
+        if state.shuffle_state and cap.supports_shuffle:
             badges.append("SHUF")
-        if state.repeat_state == "context":
+        if state.repeat_state == "context" and cap.supports_repeat:
             badges.append("REP:ALL")
-        elif state.repeat_state == "track":
+        elif state.repeat_state == "track" and cap.supports_repeat:
             badges.append("REP:1")
         self.query_one("#track-title", Static).update(f"{play_icon}  {t.name}")
         self.query_one("#track-artist", Static).update(t.artist_display)
         self.query_one("#track-album", Static).update(f"{t.album} · {' · '.join(badges)}")
 
         pos = state.estimated_progress_ms
-        dur = max(1, t.duration_ms)
-        self.query_one("#progress-bar", ProgressBar).update(total=dur, progress=min(pos, dur))
-        self.query_one("#time-label", Static).update(f"{_fmt_ms(pos)} / {_fmt_ms(dur)}")
+        if cap.is_live_stream:
+            self.query_one("#progress-bar", ProgressBar).update(total=100, progress=100)
+            self.query_one("#time-label", Static).update(f"[bold {cap.accent_color}]● LIVE[/]")
+        else:
+            dur = max(1, t.duration_ms)
+            self.query_one("#progress-bar", ProgressBar).update(total=dur, progress=min(pos, dur))
+            self.query_one("#time-label", Static).update(f"{_fmt_ms(pos)} / {_fmt_ms(dur)}")
         self.query_one("#visualizer-strip", Static).update(
             _render_visualizer(t.id, pos, state.is_playing)
         )
@@ -1661,10 +1749,16 @@ class SpotDeckApp(App[None]):
         self._set_status(f"Found {len(self._search_tracks)} tracks for '{query}'")
 
     def _refresh_stats_view(self) -> None:
-        stats = self.db.get_stats(days=self._stats_days)
+        prov_filter = None if self._stats_provider == "all" else self._stats_provider
+        stats = self.db.get_stats(days=self._stats_days, provider=prov_filter)
         window = f"Last {self._stats_days} days" if self._stats_days else "All Time"
+        scope_label = (
+            f"{window} · {get_provider_capabilities(prov_filter).label}"
+            if prov_filter
+            else f"{window} · All Services"
+        )
         summary = (
-            f"[bold #1DB954]{window}[/]  ·  "
+            f"[bold #1DB954]{scope_label}[/]  ·  "
             f"Plays: [bold]{stats.total_plays}[/] ({stats.completed_plays} full, {stats.skipped_plays} skipped / {stats.skip_rate_pct}%)  ·  "
             f"Listened: [bold]{stats.total_minutes} min[/]  ·  "
             f"Unique: [bold]{stats.unique_tracks}[/] tracks / [bold]{stats.unique_artists}[/] artists  ·  "
@@ -1672,6 +1766,14 @@ class SpotDeckApp(App[None]):
             f"Flow Focus: [bold]{stats.flow_focus_sessions}[/] ({stats.flow_focus_minutes}m)"
         )
         self.query_one("#stats-summary", Static).update(summary)
+        if stats.provider_breakdown:
+            parts = []
+            for p_id, p_plays, p_mins in stats.provider_breakdown:
+                pcap = get_provider_capabilities(p_id)
+                parts.append(f"[bold {pcap.accent_color}]{pcap.label}[/] {p_plays} ({p_mins:.1f}m)")
+            self.query_one("#stats-services", Static).update("Services: " + "  ·  ".join(parts))
+        else:
+            self.query_one("#stats-services", Static).update("")
         self.query_one("#stats-heatmap", Static).update(
             _render_hourly_heatmap(stats.hourly_counts)
         )
@@ -1691,8 +1793,10 @@ class SpotDeckApp(App[None]):
         for row in stats.recent_plays:
             when = datetime.fromtimestamp(float(row["started_at"])).strftime("%m-%d %H:%M")
             status = "Skipped" if row["skipped"] else "Played"
+            prov = get_provider_capabilities(str(row.get("provider") or "spotify")).label
             rp.add_row(
                 when,
+                prov,
                 str(row["track_name"]),
                 str(row["artist_name"]),
                 _fmt_ms(int(row["played_ms"])),
@@ -1749,24 +1853,16 @@ class SpotDeckApp(App[None]):
             if diag.running
             else ("Installed (note: some accounts get Spotify DRM code 1)" if diag.binary_path else "Not installed")
         )
-        au_client = self._clients.get("audius")
-        if isinstance(au_client, AudiusClient):
-            au_backend = (
-                "Local mpv"
-                if au_client.audio_backend == "mpv"
-                else "Web Speaker (Direct MP3)"
-            )
-            mpv_note = "mpv installed" if au_client.mpv_available else "mpv not installed"
-            handle_note = f" · @{au_client.handle}" if au_client.handle else ""
-            au_state = f"[bold #CC0FE0]READY (FREE API)[/] ({au_backend} · {mpv_note}{handle_note})"
-        elif "audius" in self._clients:
-            au_state = "[bold #CC0FE0]DEMO[/] (Web Speaker / mpv)"
-        else:
-            au_state = "Unavailable"
+        ready_labels = [
+            f"[bold {get_provider_capabilities(p).accent_color}]{get_provider_capabilities(p).label}[/]"
+            for p in SUPPORTED_PROVIDERS
+            if p in self._clients
+        ]
+        cap = get_provider_capabilities(self._active_provider)
         lines = [
-            f"Active Service: [bold]{self._active_provider.capitalize()}[/]  ·  Audio Mode: {mode_label}",
-            f"Web Speaker (Spotify DRM + Audius MP3): {wp_state}",
-            f"Audius Open API: {au_state}",
+            f"Active Service: [bold {cap.accent_color}]{cap.label}[/]  ·  Audio Mode: {mode_label}",
+            f"Connected Services ({len(ready_labels)}): {' · '.join(ready_labels)}",
+            f"Web Speaker (Spotify DRM + Direct Audio + YouTube IFrame): {wp_state}",
             f"Advanced go-librespot: {ls_state}",
         ]
         self.query_one("#speaker-diag", Static).update("\n".join(lines))
@@ -1812,7 +1908,7 @@ class SpotDeckApp(App[None]):
 
     async def _post_action_sync(self, *, force_queue: bool = False) -> None:
         """Avoid double-polling Spotify Web API after user playback actions."""
-        if self.demo_mode or self._active_provider == "audius":
+        if self.demo_mode or self._active_provider != "spotify":
             await self._poll_spotify(force_queue=force_queue)
         elif self.web_player.is_running and self.web_player.status().ready:
             if force_queue:
@@ -2167,6 +2263,9 @@ class SpotDeckApp(App[None]):
     async def action_seek_back(self) -> None:
         if self._input_is_focused() or not self._playback or not self._playback.track:
             return
+        if not get_provider_capabilities(self._active_provider).supports_seek:
+            self._set_status("Seek is not available on live radio streams")
+            return
         target = max(0, self._playback.estimated_progress_ms - 10_000)
         if self._web_speaker_controls_available():
             if self.web_player.enqueue_command("seek", target):
@@ -2181,6 +2280,9 @@ class SpotDeckApp(App[None]):
 
     async def action_seek_forward(self) -> None:
         if self._input_is_focused() or not self._playback or not self._playback.track:
+            return
+        if not get_provider_capabilities(self._active_provider).supports_seek:
+            self._set_status("Seek is not available on live radio streams")
             return
         dur = self._playback.track.duration_ms
         target = min(dur, self._playback.estimated_progress_ms + 10_000)
@@ -2198,6 +2300,9 @@ class SpotDeckApp(App[None]):
     async def action_toggle_shuffle(self) -> None:
         if self._input_is_focused():
             return
+        if not get_provider_capabilities(self._active_provider).supports_shuffle:
+            self._set_status("Shuffle is not available on live radio streams")
+            return
         new_state = not (self._playback.shuffle_state if self._playback else False)
         try:
             await asyncio.to_thread(self.client.set_shuffle, new_state)
@@ -2208,6 +2313,9 @@ class SpotDeckApp(App[None]):
 
     async def action_cycle_repeat(self) -> None:
         if self._input_is_focused():
+            return
+        if not get_provider_capabilities(self._active_provider).supports_repeat:
+            self._set_status("Repeat is not available on live radio streams")
             return
         order = ["off", "context", "track"]
         cur = self._playback.repeat_state if self._playback else "off"
@@ -2302,6 +2410,10 @@ class SpotDeckApp(App[None]):
         if event.select.id == "provider-select":
             await self._switch_provider(str(event.value))
             return
+        if event.select.id == "stats-provider-select":
+            self._stats_provider = str(event.value)
+            self._refresh_stats_view()
+            return
         if event.select.id == "theme-select":
             self._apply_theme(str(event.value), persist=True)
             return
@@ -2316,16 +2428,18 @@ class SpotDeckApp(App[None]):
         val = str(event.value)
         if val and val != "__none__":
             try:
-                if val in ("audius_web_speaker", "audius_mpv"):
-                    new_backend = "mpv" if val == "audius_mpv" else "web_speaker"
+                if val.endswith("_web_speaker") or val.endswith("_mpv"):
+                    new_backend = "mpv" if val.endswith("_mpv") else "web_speaker"
                     if new_backend == "web_speaker" and not self.web_player.is_running:
                         self._set_audio_mode("web_speaker")
-                    self.config.audius.audio_backend = new_backend
-                    if not self.demo_mode:
-                        try:
-                            save_config(self.config)
-                        except OSError:
-                            pass
+                    sub_cfg = getattr(self.config, self._active_provider, None)
+                    if sub_cfg is not None and hasattr(sub_cfg, "audio_backend"):
+                        sub_cfg.audio_backend = new_backend
+                        if not self.demo_mode:
+                            try:
+                                save_config(self.config)
+                            except OSError:
+                                pass
                 await asyncio.to_thread(self.client.transfer_playback, val, True)
                 await self._poll_spotify()
                 if self._active_provider == "spotify":
@@ -2389,7 +2503,8 @@ class SpotDeckApp(App[None]):
             self._refresh_stats_view()
         elif bid == "btn-stats-export":
             out = self.config.db_path.parent / "wrapped.html"
-            export_wrapped_html(self.db.get_stats(days=self._stats_days), out)
+            prov_filter = None if self._stats_provider == "all" else self._stats_provider
+            export_wrapped_html(self.db.get_stats(days=self._stats_days, provider=prov_filter), out)
             self._set_status(f"Exported Wrapped HTML -> {out}")
         elif bid == "btn-flow-toggle":
             st = await asyncio.to_thread(self.flow.toggle)
