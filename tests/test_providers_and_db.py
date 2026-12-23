@@ -508,51 +508,56 @@ def test_config_and_cli_all_eight_providers(tmp_path: Path) -> None:
     assert st_args.provider == "local"
 
 
-def test_mpv_player_cross_platform_unix_and_windows_named_pipe_ipc(tmp_path: Path, monkeypatch) -> None:
+def test_mpv_player_cross_platform_unix_and_windows_named_pipe_ipc(monkeypatch) -> None:
     import io
     import json
     import socket
+    import tempfile
     import threading
 
     from spotdeck.mpv_player import MpvPlayer
 
-    # 1. POSIX Unix socket IPC round-trip
-    sock_path = tmp_path / "mpv_test.sock"
+    # 1. POSIX Unix socket IPC round-trip (keep path short for macOS 104-byte AF_UNIX limit)
     received_cmds: list[list[object]] = []
-
-    srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv_sock.bind(str(sock_path))
-    srv_sock.listen(5)
-
-    def fake_mpv_server() -> None:
-        for _ in range(2):
-            conn, _ = srv_sock.accept()
-            with conn:
-                data = conn.recv(4096)
-                req = json.loads(data.decode("utf-8").strip())
-                received_cmds.append(req["command"])
-                resp = {"error": "success", "data": 42.5 if req["command"][0] == "get_property" else None}
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-
-    t = threading.Thread(target=fake_mpv_server, daemon=True)
-    t.start()
 
     class _FakeProc:
         def poll(self):
             return None
 
-    mpv = MpvPlayer()
-    mpv._is_windows = False
-    mpv._ipc_path = sock_path
-    mpv._proc = _FakeProc()  # type: ignore[assignment]
-    try:
-        assert mpv._ipc_command("get_property", "time-pos") == 42.5
-        mpv.set_volume(55)
-        t.join(timeout=2.0)
-        assert received_cmds[0] == ["get_property", "time-pos"]
-        assert received_cmds[1] == ["set_property", "volume", 55]
-    finally:
-        srv_sock.close()
+    with tempfile.TemporaryDirectory(
+        dir="/tmp" if Path("/tmp").is_dir() else None,
+        prefix="sd_",
+    ) as sock_dir:
+        sock_path = Path(sock_dir) / "mpv.sock"
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(str(sock_path))
+        srv_sock.listen(5)
+
+        def fake_mpv_server() -> None:
+            for _ in range(2):
+                conn, _ = srv_sock.accept()
+                with conn:
+                    data = conn.recv(4096)
+                    req = json.loads(data.decode("utf-8").strip())
+                    received_cmds.append(req["command"])
+                    resp = {"error": "success", "data": 42.5 if req["command"][0] == "get_property" else None}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+        t = threading.Thread(target=fake_mpv_server, daemon=True)
+        t.start()
+
+        mpv = MpvPlayer()
+        mpv._is_windows = False
+        mpv._ipc_path = sock_path
+        mpv._proc = _FakeProc()  # type: ignore[assignment]
+        try:
+            assert mpv._ipc_command("get_property", "time-pos") == 42.5
+            mpv.set_volume(55)
+            t.join(timeout=2.0)
+            assert received_cmds[0] == ["get_property", "time-pos"]
+            assert received_cmds[1] == ["set_property", "volume", 55]
+        finally:
+            srv_sock.close()
 
     # 2. Windows Named Pipe IPC path & payload formatting
     win_mpv = MpvPlayer()

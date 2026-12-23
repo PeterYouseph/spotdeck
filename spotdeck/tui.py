@@ -13,6 +13,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.theme import Theme
 from textual.widgets import (
     Button,
@@ -1473,48 +1474,51 @@ class SpotDeckApp(App[None]):
             t = self._playback.track
             cap = get_provider_capabilities(self._active_provider)
             pos = self._playback.estimated_progress_ms
-            if cap.is_live_stream:
-                self.query_one("#progress-bar", ProgressBar).update(total=100, progress=100)
-                time_str = f"[bold {cap.accent_color}]● LIVE[/]"
-            else:
-                dur = max(1, t.duration_ms)
-                bar = self.query_one("#progress-bar", ProgressBar)
-                bar.update(total=dur, progress=min(pos, dur))
-                time_str = f"{_fmt_ms(pos)} / {_fmt_ms(dur)}"
-            if time_str != self._last_rendered_time_str:
-                self._last_rendered_time_str = time_str
-                self.query_one("#time-label", Static).update(time_str)
-            self.query_one("#visualizer-strip", Static).update(
-                _render_visualizer(t.id, pos, self._playback.is_playing)
-            )
-            if self._visual_mode != "art" and self._art_size != (0, 0):
-                aw, ah = self._art_size
-                if self._playback.is_playing:
-                    self._visual_frame_idx = (self._visual_frame_idx + 1) % 10_000
-                seed = f"{t.id}:{t.album}"
-                if self.art_renderer.has_cached_mode(
-                    mode=self._visual_mode,
-                    track_id=t.id,
-                    image_url=t.image_url,
-                    fallback_seed=seed,
-                    width=aw,
-                    height_rows=ah,
-                ):
-                    frame_text = self.art_renderer.render_mode_frame(
+            try:
+                if cap.is_live_stream:
+                    self.query_one("#progress-bar", ProgressBar).update(total=100, progress=100)
+                    time_str = f"[bold {cap.accent_color}]● LIVE[/]"
+                else:
+                    dur = max(1, t.duration_ms)
+                    bar = self.query_one("#progress-bar", ProgressBar)
+                    bar.update(total=dur, progress=min(pos, dur))
+                    time_str = f"{_fmt_ms(pos)} / {_fmt_ms(dur)}"
+                if time_str != self._last_rendered_time_str:
+                    self._last_rendered_time_str = time_str
+                    self.query_one("#time-label", Static).update(time_str)
+                self.query_one("#visualizer-strip", Static).update(
+                    _render_visualizer(t.id, pos, self._playback.is_playing)
+                )
+                if self._visual_mode != "art" and self._art_size != (0, 0):
+                    aw, ah = self._art_size
+                    if self._playback.is_playing:
+                        self._visual_frame_idx = (self._visual_frame_idx + 1) % 10_000
+                    seed = f"{t.id}:{t.album}"
+                    if self.art_renderer.has_cached_mode(
                         mode=self._visual_mode,
                         track_id=t.id,
                         image_url=t.image_url,
                         fallback_seed=seed,
-                        frame_idx=self._visual_frame_idx,
-                        is_playing=self._playback.is_playing,
                         width=aw,
                         height_rows=ah,
-                    )
-                    self.query_one("#album-art", Static).update(frame_text)
-                elif not self._visual_warm_task or self._visual_warm_task.done():
-                    self._visual_warm_task = asyncio.create_task(
-                        self._warm_visual_mode(t, self._visual_mode)
-                    )
+                    ):
+                        frame_text = self.art_renderer.render_mode_frame(
+                            mode=self._visual_mode,
+                            track_id=t.id,
+                            image_url=t.image_url,
+                            fallback_seed=seed,
+                            frame_idx=self._visual_frame_idx,
+                            is_playing=self._playback.is_playing,
+                            width=aw,
+                            height_rows=ah,
+                        )
+                        self.query_one("#album-art", Static).update(frame_text)
+                    elif not self._visual_warm_task or self._visual_warm_task.done():
+                        self._visual_warm_task = asyncio.create_task(
+                            self._warm_visual_mode(t, self._visual_mode)
+                        )
+            except NoMatches:
+                return
             if self._current_lyrics and self._current_lyrics.has_synced:
                 self._render_lyrics()
 

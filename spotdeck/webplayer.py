@@ -854,18 +854,42 @@ class WebPlayerServer:
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
+            def _drain_request_body(self) -> None:
+                """Drain request body before closing so BSD/macOS won't send TCP RST."""
+                raw_len = self.headers.get("Content-Length")
+                if not raw_len:
+                    return
+                try:
+                    remaining = min(max(0, int(raw_len)), 65536)
+                except ValueError:
+                    return
+                if remaining > 0:
+                    try:
+                        self.rfile.read(remaining)
+                    except OSError:
+                        pass
+
+            def _send_empty(self, code: int, extra_headers: dict[str, str] | None = None) -> None:
+                self.send_response(code)
+                if extra_headers:
+                    for key, val in extra_headers.items():
+                        self.send_header(key, val)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
             def _check_local(self) -> bool:
                 if not _is_local_client(self.client_address[0]):
-                    self.send_response(403)
-                    self.end_headers()
+                    self._drain_request_body()
+                    self._send_empty(403)
                     return False
                 return True
 
             def _check_nonce(self) -> bool:
                 provided = self.headers.get("X-SpotDeck-Nonce") or ""
                 if not secrets.compare_digest(provided, parent._nonce):
-                    self.send_response(403)
-                    self.end_headers()
+                    self._drain_request_body()
+                    self._send_empty(403)
                     return False
                 return True
 
@@ -920,14 +944,12 @@ class WebPlayerServer:
                 if self.path.startswith("/api/events"):
                     parsed_req = urllib.parse.urlparse(self.path)
                     if parsed_req.path != "/api/events":
-                        self.send_response(404)
-                        self.end_headers()
+                        self._send_empty(404)
                         return
                     qs = urllib.parse.parse_qs(parsed_req.query)
                     provided = (qs.get("nonce") or [self.headers.get("X-SpotDeck-Nonce") or ""])[0]
                     if not secrets.compare_digest(provided, parent._nonce):
-                        self.send_response(403)
-                        self.end_headers()
+                        self._send_empty(403)
                         return
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -954,21 +976,18 @@ class WebPlayerServer:
                 if self.path.startswith("/api/local/file"):
                     parsed_req = urllib.parse.urlparse(self.path)
                     if parsed_req.path != "/api/local/file":
-                        self.send_response(404)
-                        self.end_headers()
+                        self._send_empty(404)
                         return
                     qs = urllib.parse.parse_qs(parsed_req.query)
                     provided = (qs.get("nonce") or [self.headers.get("X-SpotDeck-Nonce") or ""])[0]
                     if not secrets.compare_digest(provided, parent._nonce):
-                        self.send_response(403)
-                        self.end_headers()
+                        self._send_empty(403)
                         return
                     file_id = (qs.get("id") or [""])[0]
                     with parent._lock:
                         fpath = parent._local_files.get(file_id)
                     if fpath is None or not fpath.is_file():
-                        self.send_response(404)
-                        self.end_headers()
+                        self._send_empty(404)
                         return
                     file_size = fpath.stat().st_size
                     ctype = mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
@@ -987,9 +1006,7 @@ class WebPlayerServer:
                             if start <= end < file_size:
                                 status_code = 206
                             else:
-                                self.send_response(416)
-                                self.send_header("Content-Range", f"bytes */{file_size}")
-                                self.end_headers()
+                                self._send_empty(416, {"Content-Range": f"bytes */{file_size}"})
                                 return
                         except ValueError:
                             start, end, status_code = 0, file_size - 1, 200
@@ -1029,15 +1046,14 @@ class WebPlayerServer:
                     self.wfile.write(body)
                     return
 
-                self.send_response(404)
-                self.end_headers()
+                self._send_empty(404)
 
             def do_POST(self) -> None:  # noqa: N802
                 if not self._check_local():
                     return
                 if self.path not in ("/api/status", "/api/audio/status", "/api/yt/status"):
-                    self.send_response(404)
-                    self.end_headers()
+                    self._drain_request_body()
+                    self._send_empty(404)
                     return
                 if not self._check_nonce():
                     return
@@ -1046,8 +1062,7 @@ class WebPlayerServer:
                 try:
                     data = json.loads(raw.decode("utf-8"))
                 except ValueError:
-                    self.send_response(400)
-                    self.end_headers()
+                    self._send_empty(400)
                     return
 
                 if self.path == "/api/yt/status":

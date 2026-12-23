@@ -36,6 +36,14 @@ def _install_hint(binary: str) -> str:
     return f"`{binary}` is not installed. Install via `sudo apt install mpv` or switch audio output to Web Speaker."
 
 
+def _default_unix_ipc_path() -> Path:
+    candidate = Path(tempfile.gettempdir()) / f"spotdeck-mpv-{os.getpid()}.sock"
+    # macOS limits AF_UNIX sun_path to 104 bytes; fall back to /tmp if TMPDIR is deep
+    if len(str(candidate).encode("utf-8")) >= 96 and Path("/tmp").is_dir():
+        return Path("/tmp") / f"sd-mpv-{os.getpid()}.sock"
+    return candidate
+
+
 class MpvPlayer:
     """Zero-dependency mpv controller using Unix JSON IPC (Linux/WSL2/macOS) or Named Pipe (Windows)."""
 
@@ -43,7 +51,7 @@ class MpvPlayer:
         self.binary = binary
         self._proc: subprocess.Popen[bytes] | None = None
         self._is_windows = os.name == "nt"
-        self._ipc_path = Path(tempfile.gettempdir()) / f"spotdeck-mpv-{os.getpid()}.sock"
+        self._ipc_path = _default_unix_ipc_path()
         self._pipe_name = rf"\\.\pipe\spotdeck-mpv-{os.getpid()}"
         self._lock = threading.Lock()
         self._volume_percent: int = 80
